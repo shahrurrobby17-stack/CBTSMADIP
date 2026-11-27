@@ -1,0 +1,96 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    min-height: 100svh;
+    min-height: 100dvh;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: none;
+    overscroll-behavior-y: none;
+    touch-action: pan-y;
+    overflow-x: hidden;
+  }
+
+  body,
+  #root {
+    min-height: 100svh;
+    min-height: 100dvh;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: none;
+    overscroll-behavior-y: none;
+    touch-action: pan-y;
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #eef1f6;
+    color: #1e293b;
+  }
+
+  @media (pointer: coarse) {
+    html,
+    body,
+    #root {
+      overscroll-behavior: none;
+      overscroll-behavior-y: none;
+      -webkit-touch-callout: none;
+    }
+  }
+
+  :fullscreen,
+  :-webkit-full-screen {
+    width: 100vw;
+    min-height: 100svh;
+    min-height: 100dvh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: none;
+    overscroll-behavior-y: none;
+    scroll-behavior: smooth;
+    background-color: #eef1f6;
+  }
+
+  @media (display-mode: fullscreen) {
+    html,
+    body,
+    #root {
+      min-height: 100dvh;
+      width: 100%;
+      overscroll-behavior: none;
+      overscroll-behavior-y: none;
+    }
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes cbtSlideUp {
+  0% {
+    opacity: 0;
+    transform: translateY(44px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-cbt-slide-up {
+  animation: cbtSlideUp 0.65s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
