@@ -1,0 +1,24 @@
+name: Sync ke CBTSMADIP
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout kode dari CBTSMADIP-SYNC
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push otomatis ke CBTSMADIP
+        env:
+          PAT: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          git config user.name "GitHub Action Sync"
+          git config user.email "actions@github.com"
+          git remote add target https://${PAT}@github.com/shahrurrobby17-stack/CBTSMADIP.git
+          git push target main --force
