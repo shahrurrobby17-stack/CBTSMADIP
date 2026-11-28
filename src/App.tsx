@@ -64,7 +64,7 @@ import {
   startExamOnServer,
   submitExamToServer,
 } from './utils/vercelStorage';
-import { Power } from 'lucide-react';
+import { Maximize2, Power, ShieldAlert } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 type AppStage =
@@ -4303,7 +4303,116 @@ export default function App() {
     );
   }, []);
 
+  const isRealTouchMobileDevice = useCallback(() => {
+    if (typeof window === 'undefined') return false;
+    const uaMobile = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(
+      navigator.userAgent || ''
+    );
+    const coarseNoHover =
+      Boolean(window.matchMedia?.('(pointer: coarse)').matches) &&
+      Boolean(window.matchMedia?.('(hover: none)').matches);
+    const hasTouchPoints = (navigator.maxTouchPoints || 0) > 0;
+    return uaMobile || (coarseNoHover && hasTouchPoints);
+  }, []);
+
+  const detectMobileSplitScreen = useCallback((): boolean => {
+    if (typeof window === 'undefined') return false;
+    if (!isRealTouchMobileDevice()) return false;
+
+    const sw = Number(window.screen?.width || 0);
+    const sh = Number(window.screen?.height || 0);
+    if (sw <= 0 || sh <= 0) return false;
+
+    const screenShort = Math.min(sw, sh);
+    const screenLong = Math.max(sw, sh);
+    const screenArea = screenShort * screenLong;
+    if (screenArea <= 0) return false;
+
+    const vw = Number(
+      window.innerWidth || document.documentElement?.clientWidth || 0
+    );
+    const vh = Number(
+      window.innerHeight || document.documentElement?.clientHeight || 0
+    );
+    const ow = Number(window.outerWidth || vw);
+    const oh = Number(window.outerHeight || vh);
+    if (vw <= 0 || vh <= 0) return false;
+
+    const orientationType = String(
+      window.screen?.orientation?.type || ''
+    ).toLowerCase();
+    const isDeviceLandscape = orientationType
+      ? orientationType.startsWith('landscape')
+      : sw > sh ||
+        (vw > screenShort + 32 &&
+          typeof window.orientation === 'number' &&
+          Math.abs(window.orientation) === 90);
+
+    const expectedFullW = isDeviceLandscape ? screenLong : screenShort;
+    const expectedFullH = isDeviceLandscape ? screenShort : screenLong;
+
+    const widthRatio = vw / expectedFullW;
+    const heightRatio = vh / expectedFullH;
+    const outerWidthRatio = ow > 0 ? ow / expectedFullW : widthRatio;
+    const outerHeightRatio = oh > 0 ? oh / expectedFullH : heightRatio;
+    const areaRatio = (vw * vh) / screenArea;
+
+    const activeEl = document.activeElement as HTMLElement | null;
+    const isInputFocused = Boolean(
+      activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable)
+    );
+    const recentlyFocusedInput =
+      isInputFocused || Date.now() - mobileInputFocusedAtRef.current < 1400;
+
+    // 1. Horizontal shrink: catches side-by-side split-screen (landscape) and floating windows.
+    //    On-screen keyboards never shrink window.innerWidth.
+    if (widthRatio < 0.78 || outerWidthRatio < 0.78) {
+      return true;
+    }
+
+    // 2. Window offset: catches bottom/right split-screen halves or floating pop-up windows.
+    const winScreenX = Number(
+      typeof window.screenX === 'number'
+        ? window.screenX
+        : (window as Window & { screenLeft?: number }).screenLeft || 0
+    );
+    const winScreenY = Number(
+      typeof window.screenY === 'number'
+        ? window.screenY
+        : (window as Window & { screenTop?: number }).screenTop || 0
+    );
+    if (winScreenY > expectedFullH * 0.22 || winScreenX > expectedFullW * 0.18) {
+      return true;
+    }
+
+    // 3. Vertical & area shrink: catches top/bottom split-screen in portrait.
+    //    Exclude legitimate soft-keyboard resizing when an input is focused.
+    if (!recentlyFocusedInput) {
+      if (heightRatio < 0.68 || outerHeightRatio < 0.70 || areaRatio < 0.66) {
+        return true;
+      }
+    } else {
+      const vvH = window.visualViewport?.height || vh;
+      if (
+        oh > 0 &&
+        outerHeightRatio < 0.68 &&
+        heightRatio < 0.66 &&
+        vvH >= vh * 0.92
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }, [isRealTouchMobileDevice]);
+
   const [isFullscreenActive, setIsFullscreenActive] = useState<boolean>(false);
+  const [isMobileSplitScreenBlocked, setIsMobileSplitScreenBlocked] =
+    useState<boolean>(false);
 
   const requestCbtFullscreen = useCallback(() => {
     const docEl = document.documentElement as HTMLElement & {
@@ -5003,12 +5112,16 @@ export default function App() {
             const recentlyFocusedInput =
               (activeTag === 'INPUT' || activeTag === 'TEXTAREA') &&
               Date.now() - mobileInputFocusedAtRef.current < 900;
+            const splitDetected = detectMobileSplitScreen();
             if (
-              !recentlyFocusedInput &&
-              (document.visibilityState === 'hidden' || !document.hasFocus())
+              splitDetected ||
+              (!recentlyFocusedInput &&
+                (document.visibilityState === 'hidden' || !document.hasFocus()))
             ) {
               lockStudentByViolation(
-                'Menarik status bar atau keluar dari mode layar penuh saat ujian berlangsung'
+                splitDetected
+                  ? 'Menggunakan mode layar belah (split-screen) atau jendela mengambang di HP saat ujian berlangsung'
+                  : 'Menarik status bar atau keluar dari mode layar penuh saat ujian berlangsung'
               );
               return;
             }
@@ -5041,6 +5154,7 @@ export default function App() {
     exitCbtFullscreen,
     isMobilePhoneDevice,
     isStandaloneAppOrWebView,
+    detectMobileSplitScreen,
     showExitAppConfirmModal,
     stage,
     examSubmissionStatus,
@@ -5048,6 +5162,93 @@ export default function App() {
     handleUpdateParticipants,
     participant.username,
     effectiveExamPackage?.questions?.length,
+  ]);
+
+  // Real-time anti-split-screen & anti-floating-window monitor for mobile phones (student CBT stages only)
+  useEffect(() => {
+    if (isAdminOrProctorStageOrAuth) {
+      setIsMobileSplitScreenBlocked(false);
+      return;
+    }
+    if (!isRealTouchMobileDevice()) {
+      setIsMobileSplitScreenBlocked(false);
+      return;
+    }
+
+    let confirmTimer: number | null = null;
+    const clearConfirmTimer = () => {
+      if (confirmTimer !== null) {
+        window.clearTimeout(confirmTimer);
+        confirmTimer = null;
+      }
+    };
+
+    const evaluateSplitScreen = () => {
+      const splitNow = detectMobileSplitScreen();
+      if (!splitNow) {
+        clearConfirmTimer();
+        setIsMobileSplitScreenBlocked(false);
+        return;
+      }
+
+      setIsMobileSplitScreenBlocked(true);
+
+      if (confirmTimer === null) {
+        confirmTimer = window.setTimeout(() => {
+          confirmTimer = null;
+          if (!detectMobileSplitScreen()) {
+            setIsMobileSplitScreenBlocked(false);
+            return;
+          }
+          setIsMobileSplitScreenBlocked(true);
+
+          if (
+            stage === 'exam_running' &&
+            (effectiveExamPackage?.questions?.length || 0) > 0 &&
+            adminSettingsRef.current?.kunciKeluarSistem !== false &&
+            Date.now() - examStartedAtRef.current > 1500
+          ) {
+            lockStudentByViolation(
+              'Menggunakan mode layar belah (split-screen) atau jendela mengambang di HP saat ujian berlangsung'
+            );
+          }
+        }, 350);
+      }
+    };
+
+    evaluateSplitScreen();
+    window.addEventListener('resize', evaluateSplitScreen);
+    window.addEventListener('orientationchange', evaluateSplitScreen);
+    window.addEventListener('focus', evaluateSplitScreen);
+    document.addEventListener('visibilitychange', evaluateSplitScreen);
+    document.addEventListener('fullscreenchange', evaluateSplitScreen);
+    document.addEventListener('webkitfullscreenchange', evaluateSplitScreen);
+    const vv = window.visualViewport;
+    if (vv) {
+      vv.addEventListener('resize', evaluateSplitScreen);
+    }
+    const pollId = window.setInterval(evaluateSplitScreen, 750);
+
+    return () => {
+      clearConfirmTimer();
+      window.clearInterval(pollId);
+      window.removeEventListener('resize', evaluateSplitScreen);
+      window.removeEventListener('orientationchange', evaluateSplitScreen);
+      window.removeEventListener('focus', evaluateSplitScreen);
+      document.removeEventListener('visibilitychange', evaluateSplitScreen);
+      document.removeEventListener('fullscreenchange', evaluateSplitScreen);
+      document.removeEventListener('webkitfullscreenchange', evaluateSplitScreen);
+      if (vv) {
+        vv.removeEventListener('resize', evaluateSplitScreen);
+      }
+    };
+  }, [
+    isAdminOrProctorStageOrAuth,
+    isRealTouchMobileDevice,
+    detectMobileSplitScreen,
+    stage,
+    effectiveExamPackage?.questions?.length,
+    lockStudentByViolation,
   ]);
 
   // Detect student exit violation ONLY when inside active question page (exam_running)
@@ -5456,12 +5657,20 @@ export default function App() {
   };
 
   const handleConfirmParticipant = (updatedProfile: ParticipantProfile) => {
+    if (detectMobileSplitScreen()) {
+      setIsMobileSplitScreenBlocked(true);
+      return;
+    }
     requestCbtFullscreen();
     setParticipant(updatedProfile);
     setStage('confirm_test');
   };
 
   const handleStartExam = () => {
+    if (detectMobileSplitScreen()) {
+      setIsMobileSplitScreenBlocked(true);
+      return;
+    }
     const pkgAtStart = selectedPackage;
     if (getRealQuestionsCount(pkgAtStart) === 0) {
       return;
@@ -6893,6 +7102,45 @@ export default function App() {
                 Ya, Keluar CBT
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Blocker Layar Belah (Split-Screen / Floating Window) Khusus HP Siswa */}
+      {isMobileSplitScreenBlocked && !isAdminOrProctorStageOrAuth && (
+        <div
+          className="fixed inset-0 z-[9998] bg-slate-950/95 backdrop-blur-xl flex items-center justify-center p-5 select-none"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-rose-200 text-center space-y-4">
+            <div className="w-14 h-14 mx-auto rounded-full bg-rose-100 flex items-center justify-center text-rose-600">
+              <ShieldAlert className="w-7 h-7" />
+            </div>
+            <div className="space-y-2">
+              <h3 className="text-base font-extrabold text-slate-900">
+                Mode Layar Belah Diblokir
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Aplikasi CBT melarang penggunaan <strong>layar belah (split-screen)</strong> atau <strong>jendela mengambang</strong> di HP untuk mencegah kecurangan.
+              </p>
+              <p className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                Tutup mode layar belah dan kembalikan browser/aplikasi CBT ke tampilan layar penuh (1 aplikasi saja).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                requestMobileImmersiveFullscreen();
+                if (!detectMobileSplitScreen()) {
+                  setIsMobileSplitScreenBlocked(false);
+                }
+              }}
+              className="w-full py-2.5 px-4 rounded-xl bg-[#001a6e] hover:bg-[#00155a] text-white text-xs font-bold inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+            >
+              <Maximize2 className="w-4 h-4" />
+              <span>Periksa &amp; Masuk Layar Penuh</span>
+            </button>
           </div>
         </div>
       )}

@@ -469,7 +469,27 @@ export const ExamRunnerView: React.FC<ExamRunnerViewProps> = ({
   }
 
   return (
-    <main className="flex-1 max-w-[1380px] w-full mx-auto px-3 sm:px-6 py-5 flex flex-col">
+    <main
+      className="flex-1 max-w-[1380px] w-full mx-auto px-3 sm:px-6 py-5 flex flex-col select-none"
+      onContextMenu={(e) => {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          e.preventDefault();
+        }
+      }}
+      onCopy={(e) => {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          e.preventDefault();
+        }
+      }}
+      onCut={(e) => {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          e.preventDefault();
+        }
+      }}
+    >
       {/* Exam Main Card Container */}
       <div className="bg-white rounded-[14px] shadow-[0_18px_45px_-12px_rgba(15,23,42,0.14)] border border-slate-200/80 flex-1 flex flex-col overflow-hidden">
         {/* Top Header Bar inside Exam Card */}
