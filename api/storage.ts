@@ -1968,10 +1968,10 @@ async function kvPipeline(
   timeoutMs = 6000
 ): Promise<{ ok: boolean; results: unknown[]; errorInfo?: KvFailureInfo }> {
   if (kv.kind === 'supabase-rest') {
-    return supabaseRestPipeline(kv, commands, Math.max(timeoutMs, 8000));
+    return supabaseRestPipeline(kv, commands, Math.max(timeoutMs, 15000));
   }
   if (kv.kind === 'postgres') {
-    return postgresPipeline(kv, commands, Math.max(timeoutMs, 8000));
+    return postgresPipeline(kv, commands, Math.max(timeoutMs, 15000));
   }
   if (kv.kind === 'redis') {
     const runRedisPipeline = async (): Promise<{
@@ -2142,20 +2142,20 @@ async function kvPipeline(
 async function acquireKvLock(
   kv: KvConfig,
   lockToken: string,
-  ttlMs = 6000,
+  ttlMs = 15000,
   lockKey = LOCK_KEY
 ): Promise<boolean> {
-  const maxAttempts = 12;
+  const maxAttempts = 25;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const res = await kvPipeline(
       kv,
       [['SET', lockKey, lockToken, 'NX', 'PX', ttlMs]],
-      2500
+      4000
     );
     if (res.ok && res.results[0] === 'OK') {
       return true;
     }
-    const jitterMs = 35 + Math.floor(Math.random() * 55);
+    const jitterMs = 60 + Math.floor(Math.random() * 80);
     await new Promise((resolve) => setTimeout(resolve, jitterMs));
   }
   return false;
@@ -2178,7 +2178,7 @@ async function releaseKvLock(
           lockToken,
         ],
       ],
-      2500
+      4000
     );
   } catch {
     // Lock has short TTL and expires automatically
@@ -2189,7 +2189,7 @@ async function withKvScopedLock<T>(
   kv: KvConfig | null,
   lockKey: string,
   fn: () => Promise<T>,
-  ttlMs = 6000
+  ttlMs = 15000
 ): Promise<T> {
   if (!kv) {
     return fn();
@@ -2210,7 +2210,7 @@ async function withKvDistributedLock<T>(
   kv: KvConfig | null,
   fn: () => Promise<T>
 ): Promise<T> {
-  return withKvScopedLock(kv, LOCK_KEY, fn, 6000);
+  return withKvScopedLock(kv, LOCK_KEY, fn, 15000);
 }
 
 async function readMetaUpdatedAtFromKV(kv: KvConfig): Promise<number> {
@@ -2233,6 +2233,7 @@ async function readFromVercelKV(
     onlyStudentSub?: string;
     studentSub?: string;
     pkgSince?: number;
+    onlyPackageIds?: string[];
   }
 ): Promise<Record<string, unknown> | null> {
   const skipPackagesHash = Boolean(options?.skipPackagesHash);
@@ -2248,9 +2249,26 @@ async function readFromVercelKV(
     typeof options?.pkgSince === 'number' && options.pkgSince > 0
       ? options.pkgSince
       : 0;
+  const onlyPkgIdsClean = Array.from(
+    new Set(
+      Array.isArray(options?.onlyPackageIds)
+        ? options.onlyPackageIds
+            .map((id) => String(id || '').trim())
+            .filter((id) => Boolean(id) && id !== '__meta__')
+        : []
+    )
+  );
   const needTargetedStudentPackages = !skipPackagesHash && Boolean(studentSubUpper);
+  const needOnlySpecificPackages =
+    !skipPackagesHash &&
+    !needTargetedStudentPackages &&
+    pkgSince <= 0 &&
+    onlyPkgIdsClean.length > 0;
   const deferFullPackagesCheck =
-    !skipPackagesHash && !needTargetedStudentPackages && pkgSince > 0;
+    !skipPackagesHash &&
+    !needTargetedStudentPackages &&
+    !needOnlySpecificPackages &&
+    pkgSince > 0;
 
   const studentsCmd: unknown[] = onlyStudentUpper
     ? [
@@ -2274,7 +2292,9 @@ async function readFromVercelKV(
     ['GET', META_KEY],
     ['GET', SCHEDULES_KEY],
     ['GET', TOKEN_KEY],
-    skipPackagesHash || needTargetedStudentPackages || deferFullPackagesCheck
+    needOnlySpecificPackages
+      ? ['HMGET', PACKAGES_HASH_KEY, '__meta__', ...onlyPkgIdsClean]
+      : skipPackagesHash || needTargetedStudentPackages || deferFullPackagesCheck
       ? ['HGET', PACKAGES_HASH_KEY, '__meta__']
       : ['HGETALL', PACKAGES_HASH_KEY],
   ];
@@ -2328,7 +2348,21 @@ async function readFromVercelKV(
     metaDoc = parseKvJsonValue(pipe.results[3]);
     schedulesDoc = parseKvJsonValue(pipe.results[4]);
     tokenDoc = parseKvJsonValue(pipe.results[5]);
-    if (
+    if (needOnlySpecificPackages) {
+      const hmgetArr = Array.isArray(pipe.results[6])
+        ? (pipe.results[6] as unknown[])
+        : [];
+      const metaPkg = parseKvJsonValue(hmgetArr[0]);
+      if (metaPkg) {
+        packagesHashMap.__meta__ = metaPkg as Record<string, any>;
+      }
+      onlyPkgIdsClean.forEach((pkgId, idx) => {
+        const parsed = parseKvJsonValue(hmgetArr[idx + 1]);
+        if (parsed && typeof parsed === 'object') {
+          packagesHashMap[pkgId] = parsed as Record<string, any>;
+        }
+      });
+    } else if (
       skipPackagesHash ||
       needTargetedStudentPackages ||
       deferFullPackagesCheck
@@ -2366,7 +2400,11 @@ async function readFromVercelKV(
           ['GET', SCHEDULES_KEY],
           ['GET', TOKEN_KEY],
         ]),
-        skipPackagesHash || deferFullPackagesCheck
+        needOnlySpecificPackages
+          ? kvPipeline(kv, [
+              ['HMGET', PACKAGES_HASH_KEY, '__meta__', ...onlyPkgIdsClean],
+            ])
+          : skipPackagesHash || deferFullPackagesCheck
           ? kvPipeline(kv, [['HGET', PACKAGES_HASH_KEY, '__meta__']])
           : kvPipeline(kv, [['HKEYS', PACKAGES_HASH_KEY]]),
       ]);
@@ -2420,7 +2458,33 @@ async function readFromVercelKV(
       schedulesDoc = parseKvJsonValue(metaSchedTokRes.results[1]);
       tokenDoc = parseKvJsonValue(metaSchedTokRes.results[2]);
     }
-    if (skipPackagesHash) {
+    if (needOnlySpecificPackages) {
+      if (pkgKeysRes.ok && Array.isArray(pkgKeysRes.results[0])) {
+        const hmgetArr = pkgKeysRes.results[0] as unknown[];
+        const metaPkg = parseKvJsonValue(hmgetArr[0]);
+        if (metaPkg) {
+          packagesHashMap.__meta__ = metaPkg as Record<string, any>;
+        }
+        onlyPkgIdsClean.forEach((pkgId, idx) => {
+          const parsed = parseKvJsonValue(hmgetArr[idx + 1]);
+          if (parsed && typeof parsed === 'object') {
+            packagesHashMap[pkgId] = parsed as Record<string, any>;
+          }
+        });
+      } else {
+        for (const singleKey of ['__meta__', ...onlyPkgIdsClean]) {
+          const hgetRes = await kvPipeline(kv, [
+            ['HGET', PACKAGES_HASH_KEY, singleKey],
+          ]);
+          if (hgetRes.ok) {
+            const parsed = parseKvJsonValue(hgetRes.results[0]);
+            if (parsed && typeof parsed === 'object') {
+              packagesHashMap[singleKey] = parsed as Record<string, any>;
+            }
+          }
+        }
+      }
+    } else if (skipPackagesHash) {
       if (pkgKeysRes.ok) {
         const metaPkg = parseKvJsonValue(pkgKeysRes.results[0]);
         if (metaPkg) {
@@ -2626,6 +2690,19 @@ async function readFromVercelKV(
       }
     }
     // Preserve lightweight slim metadata for remaining base packages so sanitizeServerSchedules works accurately
+    for (const bPkg of basePkgsList) {
+      const bId = String(bPkg?.id || '').trim();
+      if (bId && !packagesHashMap[bId]) {
+        packagesHashMap[bId] = { ...bPkg, questions: [] };
+      }
+    }
+  }
+
+  // When reading only specific packages for a targeted write, preserve slim metadata for untouched packages
+  if (!effectiveSkipPackagesHash && needOnlySpecificPackages) {
+    const basePkgsList = Array.isArray(baseDoc?.packages)
+      ? (baseDoc!.packages as Record<string, any>[])
+      : [];
     for (const bPkg of basePkgsList) {
       const bId = String(bPkg?.id || '').trim();
       if (bId && !packagesHashMap[bId]) {
@@ -3034,14 +3111,32 @@ async function writeToVercelKV(
               .filter(Boolean)
           : [];
       const hasExistingMeta = existingPkgKeys.includes('__meta__');
-      const obsoletePkgKeys = existingPkgKeys.filter(
-        (k) => k !== '__meta__' && !desiredSet.has(k)
-      );
-
       const onlyIdSet =
         hasExistingMeta && Array.isArray(onlyIds) && onlyIds.length > 0
           ? new Set(onlyIds.map((id) => String(id).trim()).filter(Boolean))
           : null;
+
+      const obsoletePkgKeys = onlyIdSet
+        ? []
+        : existingPkgKeys.filter((k) => k !== '__meta__' && !desiredSet.has(k));
+
+      const deletedUpperSet = new Set(
+        Array.isArray(payload.deletedPackageIds)
+          ? (payload.deletedPackageIds as unknown[])
+              .map((id) => String(id || '').trim().toUpperCase())
+              .filter(Boolean)
+          : []
+      );
+      const metaPackageIds = onlyIdSet
+        ? Array.from(
+            new Set([
+              ...desiredIds,
+              ...existingPkgKeys.filter(
+                (k) => k !== '__meta__' && !deletedUpperSet.has(k.toUpperCase())
+              ),
+            ])
+          )
+        : desiredIds;
 
       const pkgsToWrite = onlyIdSet
         ? pkgList.filter((p) => onlyIdSet.has(String(p.id).trim()))
@@ -3075,7 +3170,7 @@ async function writeToVercelKV(
         deletedPackageIds: Array.isArray(payload.deletedPackageIds)
           ? payload.deletedPackageIds
           : [],
-        packageIds: desiredIds,
+        packageIds: metaPackageIds,
         updatedAt: nowTs,
       });
       batchCmds.push(['HSET', PACKAGES_HASH_KEY, '__meta__', metaValue]);
@@ -3209,24 +3304,41 @@ async function writeToVercelKV(
       slimPayload.packagesUpdatedAt = packagesMetaTsWritten;
     }
     if (packagesMirroredOk && Array.isArray(payload.packages)) {
+      const changedPkgIdSet =
+        Array.isArray(options?.changedPackageIds) &&
+        options.changedPackageIds.length > 0
+          ? new Set(
+              options.changedPackageIds
+                .map((id) => String(id || '').trim())
+                .filter(Boolean)
+            )
+          : null;
       slimPayload.packages = (payload.packages as Record<string, any>[]).map(
-        (pkg) =>
-          pkg && typeof pkg === 'object'
-            ? {
-                ...pkg,
-                questionCount: Array.isArray(pkg.questions)
-                  ? pkg.questions.filter(
-                      (q: any) =>
-                        q &&
-                        typeof q === 'object' &&
-                        !String(q.id || '').startsWith('q_demo_')
-                    ).length
-                  : typeof pkg.questionCount === 'number'
-                  ? pkg.questionCount
-                  : 0,
-                questions: [],
-              }
-            : pkg
+        (pkg) => {
+          if (!pkg || typeof pkg !== 'object') return pkg;
+          const pkgId = String(pkg.id || '').trim();
+          const realQCount = Array.isArray(pkg.questions)
+            ? pkg.questions.filter(
+                (q: any) =>
+                  q &&
+                  typeof q === 'object' &&
+                  !String(q.id || '').startsWith('q_demo_')
+              ).length
+            : 0;
+          const isExplicitlyChanged = !changedPkgIdSet || changedPkgIdSet.has(pkgId);
+          const preservedQuestionCount = isExplicitlyChanged
+            ? realQCount
+            : realQCount > 0
+            ? realQCount
+            : typeof pkg.questionCount === 'number' && pkg.questionCount > 0
+            ? pkg.questionCount
+            : 0;
+          return {
+            ...pkg,
+            questionCount: preservedQuestionCount,
+            questions: [],
+          };
+        }
       );
     }
     if (studentsMirroredOk) {
@@ -9134,12 +9246,44 @@ export default async function handler(req: any, res: any) {
         body.resultAppend !== undefined ||
         (typeof body.resultsClearedAt === 'number' && body.resultsClearedAt > 0);
 
+      const hasExplicitPkgDelete =
+        Boolean(body.forceReplacePackages) ||
+        (Array.isArray(body.deletedPackageIds) &&
+          body.deletedPackageIds.length > 0);
+      const readOnlyPkgIds =
+        bodyMutatesPackages &&
+        !hasExplicitPkgDelete &&
+        body.packages === undefined
+          ? Array.from(
+              new Set(
+                [
+                  ...(body.packageQuestionAppend &&
+                  typeof body.packageQuestionAppend === 'object'
+                    ? [
+                        String(
+                          (body.packageQuestionAppend as Record<string, any>)
+                            .packageId || ''
+                        ).trim(),
+                      ]
+                    : []),
+                  ...(body.packagePatch !== undefined
+                    ? (Array.isArray(body.packagePatch)
+                        ? body.packagePatch
+                        : [body.packagePatch]
+                      ).map((p: any) => String(p?.id || '').trim())
+                    : []),
+                ].filter(Boolean)
+              )
+            )
+          : [];
+
       const result = await enqueueSerializedWrite(() =>
         withKvDistributedLock(kv, async () => {
           const existing =
             (kv
               ? await readFromVercelKV(kv, {
                   skipPackagesHash: !bodyMutatesPackages,
+                  onlyPackageIds: readOnlyPkgIds,
                   skipStudentsHash: !bodyMutatesParticipants,
                   skipResultsHash: !bodyMutatesResults,
                 })

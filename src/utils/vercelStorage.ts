@@ -54,6 +54,8 @@ export interface VercelStorageResponse {
   packagesOmitted?: boolean;
   resultsOmitted?: boolean;
   packagesUpdatedAt?: number;
+  networkError?: boolean;
+  timeout?: boolean;
   rateLimited?: boolean;
   quotaExceeded?: boolean;
   kvError?: boolean;
@@ -829,6 +831,13 @@ export async function saveVercelStorage(
       clientNow: Date.now(),
       schemaVersion: 3,
     });
+    const isLargeUpload =
+      payload.packages !== undefined ||
+      payload.packagePatch !== undefined ||
+      payload.packageQuestionAppend !== undefined ||
+      payload.participants !== undefined ||
+      payload.resultsHistory !== undefined ||
+      serializedBody.length > 50_000;
     const useKeepalive =
       Boolean(options?.keepalive) && serializedBody.length < 55_000;
     const res = await fetchWithTimeout(
@@ -842,7 +851,7 @@ export async function saveVercelStorage(
         body: serializedBody,
         ...(useKeepalive ? { keepalive: true } : {}),
       },
-      12_000
+      isLargeUpload ? 45_000 : 15_000
     );
     if (!res.ok) {
       if (res.status === 413) {
@@ -858,6 +867,7 @@ export async function saveVercelStorage(
       const errJson = (await res.json().catch(() => ({}))) as {
         reason?: string;
         error?: string;
+        storageBackend?: 'supabase' | 'redis' | 'local';
         quotaExceeded?: boolean;
         kvError?: boolean;
         kvErrorKind?: string;
@@ -872,6 +882,9 @@ export async function saveVercelStorage(
         return {
           ok: false,
           engine: 'local',
+          ...(errJson.storageBackend
+            ? { storageBackend: errJson.storageBackend }
+            : {}),
           rateLimited: true,
           quotaExceeded: Boolean(errJson.quotaExceeded),
           kvError: Boolean(errJson.kvError),
@@ -891,6 +904,9 @@ export async function saveVercelStorage(
       return {
         ok: false,
         engine: 'local',
+        ...(errJson.storageBackend
+          ? { storageBackend: errJson.storageBackend }
+          : {}),
         status: res.status,
         reason: errJson.reason,
         error: errJson.error,
@@ -904,8 +920,18 @@ export async function saveVercelStorage(
     const json = (await res.json()) as VercelStorageResponse;
     syncServerClock(json.serverTime);
     return json;
-  } catch {
-    return { ok: false, engine: 'local', data: null };
+  } catch (err) {
+    const timedOut = isAbortTimeoutError(err);
+    return {
+      ok: false,
+      engine: 'local',
+      networkError: true,
+      timeout: timedOut,
+      error: timedOut
+        ? 'Waktu kirim data ke server habis (timeout 45 detik). Perkecil ukuran gambar di soal atau unggah per mata pelajaran.'
+        : 'Koneksi ke server terputus saat menyimpan data (network error). Periksa koneksi internet lalu coba lagi.',
+      data: null,
+    };
   }
 }
 

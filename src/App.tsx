@@ -2222,11 +2222,15 @@ export default function App() {
         });
 
         const pushPackagesToCloud = async () => {
-          const MAX_SAFE_CHUNK_BYTES = 3_000_000;
-          const MAX_SINGLE_PKG_BYTES = 2_000_000;
+          const MAX_SAFE_CHUNK_BYTES = 950_000;
+          const MAX_SINGLE_PKG_BYTES = 750_000;
           const usePatchMode =
             changedPackages.length > 0 &&
-            changedPackages.length < nextPackages.length;
+            (changedPackages.length < nextPackages.length ||
+              (!explicitDeleteOrReduce &&
+                deletedPackageIds.length === 0 &&
+                !cascadedSchedulesChanged &&
+                nextPackages.length <= 2));
           const itemsToSend = usePatchMode ? changedPackages : nextPackages;
 
           const sendSinglePackageWithChunking = async (
@@ -2374,7 +2378,7 @@ export default function App() {
                   ? res.packagesUpdatedAt
                   : res.updatedAt
               );
-              markSyncedSuccess(res.engine);
+              markSyncedSuccess(res.engine, res.storageBackend);
             } else {
               const errDetail =
                 res?.status === 401
@@ -4708,9 +4712,64 @@ export default function App() {
           };
         }
 
+        const MAX_SAFE_BACKUP_PKG_BYTES = 950_000;
+        const MAX_SINGLE_BACKUP_CHUNK_BYTES = 750_000;
         for (const pkgItem of nextPkgs) {
           if (!pkgItem || !pkgItem.id) continue;
-          const pkgRes = await saveVercelStorage({ packagePatch: [pkgItem] });
+          let pkgBytes = 0;
+          try {
+            pkgBytes = JSON.stringify(pkgItem).length;
+          } catch {
+            pkgBytes = 0;
+          }
+
+          let pkgRes: Awaited<ReturnType<typeof saveVercelStorage>>;
+          if (
+            pkgBytes > MAX_SAFE_BACKUP_PKG_BYTES &&
+            Array.isArray(pkgItem.questions) &&
+            pkgItem.questions.length > 1
+          ) {
+            const qChunks: Question[][] = [];
+            let curChunk: Question[] = [];
+            let curBytes = 2048;
+            for (const q of pkgItem.questions) {
+              let qb = 1024;
+              try {
+                qb = JSON.stringify(q).length;
+              } catch {
+                qb = 1024;
+              }
+              if (
+                curChunk.length > 0 &&
+                curBytes + qb > MAX_SINGLE_BACKUP_CHUNK_BYTES
+              ) {
+                qChunks.push(curChunk);
+                curChunk = [q];
+                curBytes = 2048 + qb;
+              } else {
+                curChunk.push(q);
+                curBytes += qb;
+              }
+            }
+            if (curChunk.length > 0) {
+              qChunks.push(curChunk);
+            }
+            pkgRes = await saveVercelStorage({
+              packagePatch: [{ ...pkgItem, questions: qChunks[0] || [] }],
+            });
+            for (let cIdx = 1; cIdx < qChunks.length && pkgRes.ok; cIdx++) {
+              pkgRes = await saveVercelStorage({
+                packageQuestionAppend: {
+                  packageId: pkgItem.id,
+                  questions: qChunks[cIdx],
+                  questionsUpdatedAt: pkgItem.questionsUpdatedAt,
+                },
+              });
+            }
+          } else {
+            pkgRes = await saveVercelStorage({ packagePatch: [pkgItem] });
+          }
+
           if (!pkgRes.ok) {
             return {
               ok: false,
