@@ -6600,13 +6600,14 @@ export default function App() {
                 ...row,
                 loginState: 'Sedang Mengerjakan',
                 requestReset: false,
-                violationReason: undefined,
-                violationAt: undefined,
-                violationSchema: undefined,
-                violationTimestamp: undefined,
-                violationCount: effectiveViolationCount,
+                violationCount:
+                  typeof row.violationCount === 'number' && row.violationCount > 0
+                    ? row.violationCount
+                    : effectiveViolationCount,
                 violationPackageId:
-                  effectiveViolationCount > 0 ? currentPkgId : undefined,
+                  effectiveViolationCount > 0
+                    ? currentPkgId
+                    : row.violationPackageId,
                 loginUpdatedAt: Date.now(),
                 draftPackageId: currentPkgId,
                 draftAnswers: restoredAnswers,
@@ -7227,12 +7228,6 @@ export default function App() {
                   ...row,
                   loginState: 'Selesai',
                   requestReset: false,
-                  violationReason: undefined,
-                  violationAt: undefined,
-                  violationSchema: undefined,
-                  violationTimestamp: undefined,
-                  violationCount: 0,
-                  violationPackageId: undefined,
                   loginUpdatedAt: Math.max(
                     (row.loginUpdatedAt || 0) + 1,
                     nowTs

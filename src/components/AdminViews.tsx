@@ -6216,7 +6216,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           isParticipantLockedByViolation(p) ||
                           Boolean(p.requestReset) ||
                           p.loginState === 'Terkunci (Pelanggaran)' ||
-                          (typeof p.violationCount === 'number' && p.violationCount > 0)
+                          (typeof p.violationCount === 'number' && p.violationCount > 0) ||
+                          Boolean(p.violationReason || p.violationAt || p.violationTimestamp)
                       ).length;
                       const resetLoginTotalCount = participants.filter(
                         (p) =>
@@ -6245,7 +6246,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                     row.loginState === 'Terkunci (Pelanggaran)' ||
                                     (typeof row.violationCount === 'number' &&
                                       row.violationCount > 0) ||
-                                    Boolean(row.violationReason || row.violationTimestamp);
+                                    Boolean(
+                                      row.violationReason ||
+                                        row.violationAt ||
+                                        row.violationTimestamp
+                                    );
                                   if (!hasViolation) return row;
                                   const resetTs = Math.max(
                                     nowTs,
@@ -6464,14 +6469,33 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                     )}
                                   </div>
                                 ) : (
-                                  <div className="flex items-center gap-2 flex-wrap">
-                                    <span>{p.loginState}</span>
-                                    {typeof p.violationCount === 'number' &&
-                                      p.violationCount > 0 && (
-                                        <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-bold">
-                                          Pelanggaran {p.violationCount}/6
-                                        </span>
-                                      )}
+                                  <div className="space-y-1">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span>{p.loginState}</span>
+                                      {typeof p.violationCount === 'number' &&
+                                        p.violationCount > 0 && (
+                                          <span
+                                            className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold ${
+                                              p.violationCount >= 6
+                                                ? 'bg-rose-600 text-white'
+                                                : 'bg-amber-50 text-amber-700 border border-amber-200'
+                                            }`}
+                                          >
+                                            Pelanggaran {p.violationCount}/6
+                                            {p.violationCount >= 6
+                                              ? ' (Jawaban Dihapus)'
+                                              : ''}
+                                          </span>
+                                        )}
+                                    </div>
+                                    {p.violationReason && (
+                                      <div className="text-[11px] text-amber-700">
+                                        {p.violationReason}
+                                        {p.violationAt
+                                          ? ` (${p.violationAt})`
+                                          : ''}
+                                      </div>
+                                    )}
                                   </div>
                                 )}
                               </td>

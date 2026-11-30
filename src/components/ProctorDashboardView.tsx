@@ -556,6 +556,9 @@ export function reconcileParticipantRow(
   let resolvedViolationCount: number | undefined = undefined;
   let resolvedViolationPackageId: string | undefined = undefined;
 
+  const violationsExplicitlyCleared =
+    maxViolationResetAt > 0 && maxViolationResetAt >= maxViolationTs;
+
   if (isLocked) {
     const vSource = incViolationTs >= existViolationTs ? incoming : existing;
     const vFallback = incViolationTs >= existViolationTs ? existing : incoming;
@@ -612,21 +615,41 @@ export function reconcileParticipantRow(
           ? candidateA
           : candidateB;
     }
-    const maxVCount = Math.max(
-      typeof existing.violationCount === 'number' ? existing.violationCount : 0,
-      typeof incoming.violationCount === 'number' ? incoming.violationCount : 0
-    );
-    const violationsExplicitlyCleared =
-      maxViolationResetAt > 0 && maxViolationResetAt >= maxViolationTs;
-    if (resolvedLoginState === 'Selesai' || violationsExplicitlyCleared) {
+    const existValidCount =
+      maxViolationResetAt === 0 || existViolationTs > maxViolationResetAt
+        ? typeof existing.violationCount === 'number'
+          ? existing.violationCount
+          : 0
+        : 0;
+    const incValidCount =
+      maxViolationResetAt === 0 || incViolationTs > maxViolationResetAt
+        ? typeof incoming.violationCount === 'number'
+          ? incoming.violationCount
+          : 0
+        : 0;
+    const maxVCount = Math.max(existValidCount, incValidCount);
+    if (violationsExplicitlyCleared) {
       resolvedViolationCount = 0;
       resolvedViolationPackageId = undefined;
-    } else if (maxVCount > 0) {
-      resolvedViolationCount = maxVCount;
-      const vPkgSource = incViolationTs >= existViolationTs ? incoming : existing;
-      const vPkgFallback = incViolationTs >= existViolationTs ? existing : incoming;
+      resolvedViolationReason = undefined;
+      resolvedViolationAt = undefined;
+      resolvedViolationSchema = undefined;
+      resolvedViolationTimestamp = undefined;
+    } else {
+      if (maxVCount > 0) {
+        resolvedViolationCount = maxVCount;
+      }
+      const vSource = incViolationTs >= existViolationTs ? incoming : existing;
+      const vFallback = incViolationTs >= existViolationTs ? existing : incoming;
+      resolvedViolationReason =
+        vSource.violationReason || vFallback.violationReason;
+      resolvedViolationAt = vSource.violationAt || vFallback.violationAt;
+      if (maxViolationTs > 0) {
+        resolvedViolationSchema = 3;
+        resolvedViolationTimestamp = maxViolationTs;
+      }
       resolvedViolationPackageId =
-        vPkgSource.violationPackageId || vPkgFallback.violationPackageId;
+        vSource.violationPackageId || vFallback.violationPackageId;
     }
   }
 
@@ -779,14 +802,11 @@ export function buildResetParticipantRowPatch(
   }
 
   const wasMaxViolated = (r.violationCount || 0) >= 6;
+  const shouldClearViolations = Boolean(options?.clearViolationCount);
   return {
     ...r,
     loginState: shouldSetBelumLogin ? 'Belum Login' : r.loginState,
     requestReset: false,
-    violationReason: undefined,
-    violationAt: undefined,
-    violationSchema: undefined,
-    violationTimestamp: undefined,
     examStartedAt: undefined,
     examDeadlineAt: undefined,
     ...(shouldSetBelumLogin
@@ -802,16 +822,17 @@ export function buildResetParticipantRowPatch(
           draftRemainingSeconds: preservedRemSeconds,
         }
       : {
-          violationCount: 0,
-          violationPackageId: undefined,
-          violationResetAt: Math.max(resetTs, (r.violationResetAt || 0) + 1),
           draftAnswers: undefined,
           draftPackageId: undefined,
           draftRemainingSeconds: undefined,
           draftUpdatedAt: Math.max(resetTs, (r.draftUpdatedAt || 0) + 1),
         }),
-    ...(options?.clearViolationCount
+    ...(shouldClearViolations
       ? {
+          violationReason: undefined,
+          violationAt: undefined,
+          violationSchema: undefined,
+          violationTimestamp: undefined,
           violationCount: 0,
           violationPackageId: undefined,
           violationResetAt: Math.max(resetTs, (r.violationResetAt || 0) + 1),
@@ -974,7 +995,8 @@ export function sanitizeParticipantRows(
       violationResetAt > 0 &&
       violationResetAt >= vTs &&
       ((typeof row.violationCount === 'number' && row.violationCount > 0) ||
-        Boolean(row.violationPackageId));
+        Boolean(row.violationPackageId) ||
+        Boolean(row.violationReason || row.violationAt || row.violationTimestamp));
 
     if (
       needsUnlock ||
@@ -1000,10 +1022,10 @@ export function sanitizeParticipantRows(
             ? ('Belum Login' as const)
             : row.loginState || ('Belum Login' as const),
         requestReset: needsUnlock ? false : Boolean(row.requestReset),
-        violationReason: needsUnlock ? undefined : row.violationReason,
-        violationAt: needsUnlock ? undefined : row.violationAt,
-        violationSchema: needsUnlock ? undefined : row.violationSchema,
-        violationTimestamp: needsUnlock ? undefined : row.violationTimestamp,
+        violationReason: needsViolationClear ? undefined : row.violationReason,
+        violationAt: needsViolationClear ? undefined : row.violationAt,
+        violationSchema: needsViolationClear ? undefined : row.violationSchema,
+        violationTimestamp: needsViolationClear ? undefined : row.violationTimestamp,
         violationCount: needsViolationClear ? 0 : row.violationCount,
         violationPackageId: needsViolationClear
           ? undefined
@@ -1579,7 +1601,7 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
         Boolean(r.requestReset) ||
         r.loginState === 'Terkunci (Pelanggaran)' ||
         (typeof r.violationCount === 'number' && r.violationCount > 0) ||
-        Boolean(r.violationReason || r.violationTimestamp)
+        Boolean(r.violationReason || r.violationAt || r.violationTimestamp)
     );
     if (!hasAnyViolation) {
       showNotice('Tidak ada catatan pelanggaran peserta yang perlu di-reset saat ini.');
@@ -1594,7 +1616,7 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
           Boolean(r.requestReset) ||
           r.loginState === 'Terkunci (Pelanggaran)' ||
           (typeof r.violationCount === 'number' && r.violationCount > 0) ||
-          Boolean(r.violationReason || r.violationTimestamp);
+          Boolean(r.violationReason || r.violationAt || r.violationTimestamp);
         if (!hasViolation) return r;
         resetCount += 1;
         const resetTs = Math.max(
@@ -4257,7 +4279,8 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
                           isParticipantLockedByViolation(p) ||
                           Boolean(p.requestReset) ||
                           p.loginState === 'Terkunci (Pelanggaran)' ||
-                          (typeof p.violationCount === 'number' && p.violationCount > 0)
+                          (typeof p.violationCount === 'number' && p.violationCount > 0) ||
+                          Boolean(p.violationReason || p.violationAt || p.violationTimestamp)
                       ).length;
                       const resetLoginTotalCount = participants.filter(
                         (p) =>
@@ -4396,14 +4419,31 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
                                   )}
                                 </div>
                               ) : (
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span>{p.loginState}</span>
-                                  {typeof p.violationCount === 'number' &&
-                                    p.violationCount > 0 && (
-                                      <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-bold">
-                                        Pelanggaran {p.violationCount}/6
-                                      </span>
-                                    )}
+                                <div className="space-y-1">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span>{p.loginState}</span>
+                                    {typeof p.violationCount === 'number' &&
+                                      p.violationCount > 0 && (
+                                        <span
+                                          className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold ${
+                                            p.violationCount >= 6
+                                              ? 'bg-rose-600 text-white'
+                                              : 'bg-amber-50 text-amber-700 border border-amber-200'
+                                          }`}
+                                        >
+                                          Pelanggaran {p.violationCount}/6
+                                          {p.violationCount >= 6
+                                            ? ' (Jawaban Dihapus)'
+                                            : ''}
+                                        </span>
+                                      )}
+                                  </div>
+                                  {p.violationReason && (
+                                    <div className="text-[11px] text-amber-700">
+                                      {p.violationReason}
+                                      {p.violationAt ? ` (${p.violationAt})` : ''}
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </td>

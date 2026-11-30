@@ -3998,6 +3998,9 @@ function mergeServerDuplicateRows(
   let resolvedViolationCount: number | undefined = undefined;
   let resolvedViolationPackageId: string | undefined = undefined;
 
+  const violationsExplicitlyCleared =
+    maxViolationResetAt > 0 && maxViolationResetAt >= maxViolationTs;
+
   if (isLocked) {
     const vSource = incViolationTs >= existViolationTs ? incoming : existing;
     const vFallback = incViolationTs >= existViolationTs ? existing : incoming;
@@ -4055,21 +4058,41 @@ function mergeServerDuplicateRows(
           ? candidateA
           : candidateB;
     }
-    const maxVCount = Math.max(
-      typeof existing.violationCount === 'number' ? existing.violationCount : 0,
-      typeof incoming.violationCount === 'number' ? incoming.violationCount : 0
-    );
-    const violationsExplicitlyCleared =
-      maxViolationResetAt > 0 && maxViolationResetAt >= maxViolationTs;
-    if (resolvedLoginState === 'Selesai' || violationsExplicitlyCleared) {
+    const existValidCount =
+      maxViolationResetAt === 0 || existViolationTs > maxViolationResetAt
+        ? typeof existing.violationCount === 'number'
+          ? existing.violationCount
+          : 0
+        : 0;
+    const incValidCount =
+      maxViolationResetAt === 0 || incViolationTs > maxViolationResetAt
+        ? typeof incoming.violationCount === 'number'
+          ? incoming.violationCount
+          : 0
+        : 0;
+    const maxVCount = Math.max(existValidCount, incValidCount);
+    if (violationsExplicitlyCleared) {
       resolvedViolationCount = 0;
       resolvedViolationPackageId = undefined;
-    } else if (maxVCount > 0) {
-      resolvedViolationCount = maxVCount;
-      const vPkgSource = incViolationTs >= existViolationTs ? incoming : existing;
-      const vPkgFallback = incViolationTs >= existViolationTs ? existing : incoming;
+      resolvedViolationReason = undefined;
+      resolvedViolationAt = undefined;
+      resolvedViolationSchema = undefined;
+      resolvedViolationTimestamp = undefined;
+    } else {
+      if (maxVCount > 0) {
+        resolvedViolationCount = maxVCount;
+      }
+      const vSource = incViolationTs >= existViolationTs ? incoming : existing;
+      const vFallback = incViolationTs >= existViolationTs ? existing : incoming;
+      resolvedViolationReason =
+        vSource.violationReason || vFallback.violationReason;
+      resolvedViolationAt = vSource.violationAt || vFallback.violationAt;
+      if (maxViolationTs > 0) {
+        resolvedViolationSchema = 3;
+        resolvedViolationTimestamp = maxViolationTs;
+      }
       resolvedViolationPackageId =
-        vPkgSource.violationPackageId || vPkgFallback.violationPackageId;
+        vSource.violationPackageId || vFallback.violationPackageId;
     }
   }
 
@@ -4089,22 +4112,31 @@ function mergeServerDuplicateRows(
     requestReset: resolvedRequestReset,
   };
 
-  if (isLocked) {
-    result.violationReason = resolvedViolationReason;
-    result.violationAt = resolvedViolationAt;
-    result.violationSchema = resolvedViolationSchema;
-    result.violationTimestamp = resolvedViolationTimestamp;
-    result.violationCount = resolvedViolationCount;
-    if (resolvedViolationPackageId) {
-      result.violationPackageId = resolvedViolationPackageId;
-    } else {
-      delete result.violationPackageId;
-    }
-  } else {
+  if (violationsExplicitlyCleared && !isLocked) {
     delete result.violationReason;
     delete result.violationAt;
     delete result.violationSchema;
     delete result.violationTimestamp;
+    result.violationCount = 0;
+    delete result.violationPackageId;
+  } else {
+    if (resolvedViolationReason) {
+      result.violationReason = resolvedViolationReason;
+    } else {
+      delete result.violationReason;
+    }
+    if (resolvedViolationAt) {
+      result.violationAt = resolvedViolationAt;
+    } else {
+      delete result.violationAt;
+    }
+    if (resolvedViolationSchema !== undefined && resolvedViolationTimestamp !== undefined) {
+      result.violationSchema = resolvedViolationSchema;
+      result.violationTimestamp = resolvedViolationTimestamp;
+    } else {
+      delete result.violationSchema;
+      delete result.violationTimestamp;
+    }
     if (resolvedViolationCount !== undefined) {
       result.violationCount = resolvedViolationCount;
     } else {
@@ -4274,14 +4306,14 @@ function sanitizeParticipantsList(
         if (row.loginState === 'Terkunci (Pelanggaran)') {
           row.loginState = 'Belum Login';
         }
-        delete row.violationReason;
-        delete row.violationAt;
-        delete row.violationSchema;
-        delete row.violationTimestamp;
       }
 
       if (maxViolationResetAt > 0 && maxViolationResetAt >= vTimestamp) {
         row.violationCount = 0;
+        delete row.violationReason;
+        delete row.violationAt;
+        delete row.violationSchema;
+        delete row.violationTimestamp;
         delete row.violationPackageId;
       }
 
@@ -7903,10 +7935,9 @@ export default async function handler(req: any, res: any) {
                 examDeadlineAt = nowTs + clampedRem * 1000;
               }
 
-              const effectiveVCount =
+              const preservedVCount =
                 typeof studentRow.violationCount === 'number' &&
-                studentRow.violationCount > 0 &&
-                studentRow.violationCount < 6
+                studentRow.violationCount > 0
                   ? studentRow.violationCount
                   : 0;
 
@@ -7914,7 +7945,7 @@ export default async function handler(req: any, res: any) {
                 ...studentRow,
                 loginState: 'Sedang Mengerjakan',
                 requestReset: false,
-                violationCount: effectiveVCount,
+                violationCount: preservedVCount,
                 examStartedAt,
                 examDeadlineAt,
                 loginUpdatedAt: Math.max(
@@ -7923,17 +7954,13 @@ export default async function handler(req: any, res: any) {
                 ),
                 ...(packageId ? { draftPackageId: packageId } : {}),
               };
-              if (effectiveVCount === 0) {
+              if (preservedVCount === 0) {
                 delete updatedRow.violationPackageId;
               }
               if (typeof studentRow.violationCount === 'number' && studentRow.violationCount >= 6) {
                 delete updatedRow.draftAnswers;
                 delete updatedRow.draftRemainingSeconds;
               }
-              delete updatedRow.violationReason;
-              delete updatedRow.violationAt;
-              delete updatedRow.violationSchema;
-              delete updatedRow.violationTimestamp;
 
               if (kv) {
                 const pipeRes = await kvPipeline(kv, [
@@ -8775,7 +8802,6 @@ export default async function handler(req: any, res: any) {
                   const nextRow = { ...row };
                   nextRow.loginState = 'Selesai';
                   nextRow.requestReset = false;
-                  nextRow.violationCount = 0;
                   nextRow.loginUpdatedAt = Math.max(
                     Number(row.loginUpdatedAt) || 0,
                     nowTs
@@ -8784,11 +8810,6 @@ export default async function handler(req: any, res: any) {
                     Number(row.draftUpdatedAt) || 0,
                     nowTs
                   );
-                  delete nextRow.violationReason;
-                  delete nextRow.violationAt;
-                  delete nextRow.violationSchema;
-                  delete nextRow.violationTimestamp;
-                  delete nextRow.violationPackageId;
                   delete nextRow.draftAnswers;
                   delete nextRow.draftPackageId;
                   delete nextRow.draftRemainingSeconds;
