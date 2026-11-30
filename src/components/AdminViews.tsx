@@ -2694,6 +2694,69 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     showNotice('Format Template Excel (Nama Siswa & Kelas) berhasil diunduh.');
   };
 
+  const handleExportParticipantsToExcel = () => {
+    try {
+      if (!participants || participants.length === 0) {
+        showNotice('Belum ada data peserta untuk diunduh.');
+        return;
+      }
+
+      const headers = [
+        'No',
+        'Username',
+        'Password',
+        'Nama Peserta',
+        'Kelas',
+        'Kode Tes',
+        'Ruang Ujian',
+        'Status',
+        'Sesi Login',
+      ];
+
+      const rows = participants.map((p, idx) => {
+        const displayPassword = p.password || `SMADIP${1547 + idx * 9}*`;
+        const currentKelas =
+          p.kelas || KELAS_OPTIONS[idx % KELAS_OPTIONS.length];
+        return [
+          idx + 1,
+          p.username || '-',
+          displayPassword,
+          p.namaPeserta || '-',
+          currentKelas,
+          p.kodeTes || 'SAS26SMADIP1',
+          resolveParticipantRuang(p),
+          p.status || 'Non Active',
+          p.loginState || 'Belum Login',
+        ];
+      });
+
+      const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+      ws['!cols'] = [
+        { wch: 6 },  // No
+        { wch: 16 }, // Username
+        { wch: 18 }, // Password
+        { wch: 34 }, // Nama Peserta
+        { wch: 14 }, // Kelas
+        { wch: 18 }, // Kode Tes
+        { wch: 16 }, // Ruang Ujian
+        { wch: 14 }, // Status
+        { wch: 22 }, // Sesi Login
+      ];
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Data Peserta');
+      const dateStr = new Date().toISOString().slice(0, 10);
+      XLSX.writeFile(wb, `Data_Peserta_SAS_${dateStr}.xlsx`);
+      showNotice(
+        `Berhasil mengunduh data ${participants.length} peserta ke file Excel!`
+      );
+    } catch (err: any) {
+      showNotice(
+        `Gagal mengunduh data peserta Excel: ${err?.message || 'Terjadi kesalahan'}`
+      );
+    }
+  };
+
   const handleUploadParticipantExcel = (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -5946,6 +6009,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     >
                       <Upload className="w-4 h-4 text-white" />
                       <span>Upload Excel (Nama Siswa & Kelas)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportParticipantsToExcel}
+                      className="px-3.5 py-2 bg-sky-50 hover:bg-sky-100 text-[#001a6e] border border-sky-200 font-bold text-xs rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shadow-2xs"
+                      title="Unduh seluruh data peserta (Username, Password, Nama, Kelas, Kode Tes) dalam format Excel (.xlsx)"
+                    >
+                      <FileSpreadsheet className="w-4 h-4 text-[#0095ff]" />
+                      <span>Unduh Data Peserta (Excel)</span>
                     </button>
                     <button
                       type="button"

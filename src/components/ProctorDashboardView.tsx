@@ -29,7 +29,9 @@ import {
   Archive,
   Edit,
   Check,
+  FileSpreadsheet,
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { TutWuriLogo } from './PusmendikHeader';
 import { getServerNow } from '../utils/vercelStorage';
 import {
@@ -4090,8 +4092,69 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Tombol Unduh Kartu Peserta dengan Format PDF */}
+                  {/* Tombol Unduh Data Peserta (Excel) & Kartu Peserta (PDF) */}
                   <div className="flex items-center gap-2.5 flex-wrap self-start md:self-auto">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        try {
+                          if (!participants || participants.length === 0) {
+                            showNotice('Belum ada data peserta untuk diunduh.');
+                            return;
+                          }
+                          const headers = [
+                            'No',
+                            'Username',
+                            'Password',
+                            'Nama Peserta',
+                            'Kelas',
+                            'Kode Tes',
+                            'Ruang Ujian',
+                            'Status',
+                            'Sesi Login',
+                          ];
+                          const rows = participants.map((p, idx) => [
+                            idx + 1,
+                            p.username || '-',
+                            p.password || `SMADIP${1547 + idx * 9}*`,
+                            p.namaPeserta || '-',
+                            p.kelas || '-',
+                            p.kodeTes || 'SAS26SMADIP1',
+                            resolveParticipantRuang(p),
+                            p.status || 'Non Active',
+                            p.loginState || 'Belum Login',
+                          ]);
+                          const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+                          ws['!cols'] = [
+                            { wch: 6 },
+                            { wch: 16 },
+                            { wch: 18 },
+                            { wch: 34 },
+                            { wch: 14 },
+                            { wch: 18 },
+                            { wch: 16 },
+                            { wch: 14 },
+                            { wch: 22 },
+                          ];
+                          const wb = XLSX.utils.book_new();
+                          XLSX.utils.book_append_sheet(wb, ws, 'Data Peserta');
+                          const dateStr = new Date().toISOString().slice(0, 10);
+                          XLSX.writeFile(wb, `Data_Peserta_SAS_${dateStr}.xlsx`);
+                          showNotice(
+                            `Berhasil mengunduh data ${participants.length} peserta ke file Excel!`
+                          );
+                        } catch (err: any) {
+                          showNotice(
+                            `Gagal mengunduh data peserta Excel: ${err?.message || 'Terjadi kesalahan'}`
+                          );
+                        }
+                      }}
+                      className="px-3.5 py-2 bg-sky-50 hover:bg-sky-100 text-[#001a6e] border border-sky-200 font-bold text-xs rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shadow-2xs"
+                      title="Unduh seluruh data peserta (Username, Password, Nama, Kelas, Kode Tes) dalam format Excel (.xlsx)"
+                    >
+                      <FileSpreadsheet className="w-4 h-4 text-[#0095ff]" />
+                      <span>Unduh Data Peserta (Excel)</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
