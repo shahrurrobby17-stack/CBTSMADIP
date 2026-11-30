@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import Redis from 'ioredis';
 
 const STORAGE_KEY = 'smadip_cbt_vercel_storage_v1';
 const STUDENTS_HASH_KEY = 'smadip_cbt_vercel_students_v1';
@@ -11,8 +12,10 @@ const TOKEN_KEY = 'smadip_cbt_vercel_token_v1';
 const META_KEY = 'smadip_cbt_vercel_meta_v1';
 const LOCK_KEY = 'smadip_cbt_vercel_lock_v1';
 const SESSION_SECRET_KEY = 'smadip_cbt_internal_session_secret_v1';
+const SESSION_KEY_PREFIX = 'smadip_cbt_session:';
+const SESSION_TTL_SECONDS = 12 * 60 * 60;
 
-// Global in-memory cache, write mutex, and ephemeral session secret fallback across warm serverless invocations
+// Global in-memory cache, write mutex, Redis clients, and ephemeral session secret fallback across warm serverless invocations
 declare global {
   // eslint-disable-next-line no-var
   var __SMADIP_CBT_MEM_STORE__: Record<string, unknown> | null | undefined;
@@ -22,6 +25,8 @@ declare global {
   var __SMADIP_CBT_SCOPED_QUEUES__: Map<string, Promise<void>> | undefined;
   // eslint-disable-next-line no-var
   var __SMADIP_CBT_SESSION_SECRET__: string | undefined;
+  // eslint-disable-next-line no-var
+  var __SMADIP_CBT_REDIS_CLIENTS__: Map<string, Redis> | undefined;
 }
 
 const DEFAULT_DEMO_PARTICIPANT_IDS = new Set([
@@ -792,7 +797,11 @@ function getLocalFilePath(): string {
   }
 }
 
-function getKvConfig(): { url: string; token: string } | null {
+type KvConfig =
+  | { kind: 'rest'; url: string; token: string }
+  | { kind: 'redis'; url: string };
+
+function getKvConfig(): KvConfig | null {
   const directPairs: Array<[string | undefined, string | undefined]> = [
     [process.env.KV_REST_API_URL, process.env.KV_REST_API_TOKEN],
     [
@@ -805,7 +814,7 @@ function getKvConfig(): { url: string; token: string } | null {
     const url = String(rawUrl || '').trim();
     const token = String(rawToken || '').trim();
     if (/^https?:\/\//i.test(url) && token) {
-      return { url: url.replace(/\/$/, ''), token };
+      return { kind: 'rest', url: url.replace(/\/$/, ''), token };
     }
   }
 
@@ -825,11 +834,59 @@ function getKvConfig(): { url: string; token: string } | null {
     const tokenKey = key.replace(/_URL$/, '_TOKEN');
     const token = String(process.env[tokenKey] || '').trim();
     if (token) {
-      return { url: url.replace(/\/$/, ''), token };
+      return { kind: 'rest', url: url.replace(/\/$/, ''), token };
+    }
+  }
+
+  // Support standard Redis TCP/TLS URLs (e.g. REDIS_URL, KV_URL, UPSTASH_REDIS_URL, *_REDIS_URL)
+  const directRedisUrls = [
+    process.env.REDIS_URL,
+    process.env.REDIS_TLS_URL,
+    process.env.KV_URL,
+    process.env.UPSTASH_REDIS_URL,
+  ];
+  for (const rawRedisUrl of directRedisUrls) {
+    const rUrl = String(rawRedisUrl || '').trim();
+    if (/^rediss?:\/\//i.test(rUrl)) {
+      return { kind: 'redis', url: rUrl };
+    }
+  }
+
+  for (const key of envKeys) {
+    if (!key.endsWith('_REDIS_URL') && !key.endsWith('_REDIS_TLS_URL')) {
+      continue;
+    }
+    const rUrl = String(process.env[key] || '').trim();
+    if (/^rediss?:\/\//i.test(rUrl)) {
+      return { kind: 'redis', url: rUrl };
     }
   }
 
   return null;
+}
+
+function getRedisClient(redisUrl: string): Redis {
+  if (!globalThis.__SMADIP_CBT_REDIS_CLIENTS__) {
+    globalThis.__SMADIP_CBT_REDIS_CLIENTS__ = new Map<string, Redis>();
+  }
+  const existing = globalThis.__SMADIP_CBT_REDIS_CLIENTS__.get(redisUrl);
+  if (existing && existing.status !== 'end') {
+    return existing;
+  }
+  const client = new Redis(redisUrl, {
+    lazyConnect: true,
+    maxRetriesPerRequest: 2,
+    enableReadyCheck: false,
+    connectTimeout: 5000,
+    ...(redisUrl.toLowerCase().startsWith('rediss://')
+      ? { tls: { rejectUnauthorized: false } }
+      : {}),
+  });
+  client.on('error', () => {
+    // Handled per-command in kvPipeline so background socket events never crash serverless invocations
+  });
+  globalThis.__SMADIP_CBT_REDIS_CLIENTS__.set(redisUrl, client);
+  return client;
 }
 
 function parseKvHashResult(raw: unknown): Record<string, Record<string, any>> {
@@ -905,10 +962,73 @@ async function fetchWithTimeout(
 }
 
 async function kvPipeline(
-  kv: { url: string; token: string },
+  kv: KvConfig,
   commands: unknown[][],
   timeoutMs = 6000
 ): Promise<{ ok: boolean; results: unknown[] }> {
+  if (kv.kind === 'redis') {
+    const runRedisPipeline = async (): Promise<{
+      ok: boolean;
+      results: unknown[];
+    }> => {
+      const client = getRedisClient(kv.url);
+      if (client.status === 'wait') {
+        await Promise.race([
+          client.connect(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Redis connect timeout')), timeoutMs)
+          ),
+        ]);
+      }
+      const pipeline = client.pipeline();
+      for (const cmdParts of commands) {
+        if (!Array.isArray(cmdParts) || cmdParts.length === 0) continue;
+        const [rawCmd, ...args] = cmdParts;
+        const cmd = String(rawCmd || '').trim().toLowerCase();
+        const safeArgs = args.map((a) =>
+          typeof a === 'number' || typeof a === 'string' ? a : String(a ?? '')
+        );
+        (pipeline as unknown as { call: (c: string, ...a: (string | number)[]) => void }).call(
+          cmd,
+          ...safeArgs
+        );
+      }
+      const rawExec = await Promise.race([
+        pipeline.exec(),
+        new Promise<null>((_, reject) =>
+          setTimeout(() => reject(new Error('Redis pipeline timeout')), timeoutMs)
+        ),
+      ]);
+      if (!Array.isArray(rawExec)) {
+        return { ok: false, results: [] };
+      }
+      let hasError = false;
+      const results = rawExec.map(([err, val]) => {
+        if (err) {
+          hasError = true;
+          return undefined;
+        }
+        return val;
+      });
+      return { ok: !hasError, results };
+    };
+
+    try {
+      return await runRedisPipeline();
+    } catch {
+      try {
+        const stale = globalThis.__SMADIP_CBT_REDIS_CLIENTS__?.get(kv.url);
+        if (stale) {
+          stale.disconnect();
+          globalThis.__SMADIP_CBT_REDIS_CLIENTS__?.delete(kv.url);
+        }
+        return await runRedisPipeline();
+      } catch {
+        return { ok: false, results: [] };
+      }
+    }
+  }
+
   try {
     const response = await fetchWithTimeout(
       `${kv.url}/pipeline`,
@@ -941,7 +1061,7 @@ async function kvPipeline(
 }
 
 async function acquireKvLock(
-  kv: { url: string; token: string },
+  kv: KvConfig,
   lockToken: string,
   ttlMs = 6000,
   lockKey = LOCK_KEY
@@ -963,7 +1083,7 @@ async function acquireKvLock(
 }
 
 async function releaseKvLock(
-  kv: { url: string; token: string },
+  kv: KvConfig,
   lockToken: string,
   lockKey = LOCK_KEY
 ): Promise<void> {
@@ -987,7 +1107,7 @@ async function releaseKvLock(
 }
 
 async function withKvScopedLock<T>(
-  kv: { url: string; token: string } | null,
+  kv: KvConfig | null,
   lockKey: string,
   fn: () => Promise<T>,
   ttlMs = 6000
@@ -1008,30 +1128,17 @@ async function withKvScopedLock<T>(
 }
 
 async function withKvDistributedLock<T>(
-  kv: { url: string; token: string } | null,
+  kv: KvConfig | null,
   fn: () => Promise<T>
 ): Promise<T> {
   return withKvScopedLock(kv, LOCK_KEY, fn, 6000);
 }
 
-async function readMetaUpdatedAtFromKV(kv: {
-  url: string;
-  token: string;
-}): Promise<number> {
+async function readMetaUpdatedAtFromKV(kv: KvConfig): Promise<number> {
   try {
-    const response = await fetchWithTimeout(
-      `${kv.url}/get/${encodeURIComponent(META_KEY)}`,
-      {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${kv.token}`,
-        },
-      },
-      4000
-    );
-    if (!response.ok) return 0;
-    const json = (await response.json()) as { result?: unknown };
-    const parsed = parseKvJsonValue(json?.result);
+    const pipe = await kvPipeline(kv, [['GET', META_KEY]], 4000);
+    if (!pipe.ok) return 0;
+    const parsed = parseKvJsonValue(pipe.results[0]);
     return typeof parsed?.updatedAt === 'number' ? parsed.updatedAt : 0;
   } catch {
     return 0;
@@ -1039,7 +1146,7 @@ async function readMetaUpdatedAtFromKV(kv: {
 }
 
 async function readFromVercelKV(
-  kv: { url: string; token: string },
+  kv: KvConfig,
   options?: {
     skipPackagesHash?: boolean;
     studentSub?: string;
@@ -1116,7 +1223,7 @@ async function readFromVercelKV(
 
     if (baseRes.ok) {
       baseDoc = parseKvJsonValue(baseRes.results[0]);
-    } else {
+    } else if (kv.kind === 'rest') {
       try {
         const response = await fetchWithTimeout(
           `${kv.url}/get/${encodeURIComponent(STORAGE_KEY)}`,
@@ -1353,7 +1460,10 @@ async function readFromVercelKV(
   const basePackages = Array.isArray(doc.packages)
     ? (doc.packages as Record<string, any>[])
     : [];
-  if (hashPackageRows.length > 0 || (packagesMeta && Array.isArray(packagesMeta.packageIds))) {
+  if (
+    !skipPackagesHash &&
+    (hashPackageRows.length > 0 || (packagesMeta && Array.isArray(packagesMeta.packageIds)))
+  ) {
     const hashPkgById = new Map<string, Record<string, any>>();
     for (const hPkg of hashPackageRows) {
       const id = String(hPkg.id || '').trim();
@@ -1561,7 +1671,7 @@ async function readFromVercelKV(
 }
 
 async function writeToVercelKV(
-  kv: { url: string; token: string },
+  kv: KvConfig,
   payload: Record<string, unknown>,
   options?: {
     syncStudentsHash?: boolean;
@@ -1833,7 +1943,7 @@ async function writeToVercelKV(
       ]);
       if (basePipe.ok) {
         baseDocOk = true;
-      } else {
+      } else if (kv.kind === 'rest') {
         const response = await fetchWithTimeout(
           `${kv.url}/set/${encodeURIComponent(STORAGE_KEY)}`,
           {
@@ -1915,7 +2025,7 @@ async function writeToVercelKV(
 }
 
 async function tryAtomicKvFastPatch(
-  kv: { url: string; token: string },
+  kv: KvConfig,
   body: Record<string, unknown>,
   session?: SessionClaims | null
 ): Promise<{ handled: boolean; updatedAt: number; sessionReplaced?: boolean }> {
@@ -2045,8 +2155,22 @@ async function tryAtomicKvFastPatch(
         );
         let mergedRow: Record<string, any>;
         if (existingRow) {
+          const isLockedMaxWiped =
+            sessionRole === 'student' &&
+            existingRow.loginState === 'Terkunci (Pelanggaran)' &&
+            (Number(existingRow.violationCount) || 0) >= 6 &&
+            !existingRow.draftAnswers;
           const candidate = { ...existingRow };
           for (const [k, val] of Object.entries(normalizedPatch)) {
+            if (
+              isLockedMaxWiped &&
+              (k === 'draftAnswers' ||
+                k === 'draftPackageId' ||
+                k === 'draftRemainingSeconds' ||
+                k === 'draftUpdatedAt')
+            ) {
+              continue;
+            }
             if (val === undefined || val === null) {
               delete candidate[k];
             } else {
@@ -3109,10 +3233,11 @@ interface SessionClaims {
   sub: string;
   exp: number;
   sid?: string;
+  ks?: 1;
 }
 
 async function resolveSessionSigningSecret(
-  kv: { url: string; token: string } | null
+  kv: KvConfig | null
 ): Promise<string> {
   const envSecret = (process.env.CBT_SESSION_SECRET || '').trim();
   if (envSecret) return envSecret;
@@ -3121,36 +3246,41 @@ async function resolveSessionSigningSecret(
   }
 
   if (kv) {
-    try {
-      const readPipe = await kvPipeline(kv, [['GET', SESSION_SECRET_KEY]]);
-      const existingSecret =
-        readPipe.ok && typeof readPipe.results[0] === 'string'
-          ? readPipe.results[0].trim()
-          : '';
-      if (existingSecret && existingSecret.length >= 32) {
-        globalThis.__SMADIP_CBT_SESSION_SECRET__ = existingSecret;
-        return existingSecret;
+    const retryDelays = [0, 100, 250];
+    for (const delayMs of retryDelays) {
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
+      try {
+        const readPipe = await kvPipeline(kv, [['GET', SESSION_SECRET_KEY]]);
+        const existingSecret =
+          readPipe.ok && typeof readPipe.results[0] === 'string'
+            ? readPipe.results[0].trim()
+            : '';
+        if (existingSecret && existingSecret.length >= 32) {
+          globalThis.__SMADIP_CBT_SESSION_SECRET__ = existingSecret;
+          return existingSecret;
+        }
 
-      const generated = crypto.randomBytes(32).toString('hex');
-      const setPipe = await kvPipeline(kv, [
-        ['SET', SESSION_SECRET_KEY, generated, 'NX'],
-        ['GET', SESSION_SECRET_KEY],
-      ]);
-      const agreedSecret =
-        setPipe.ok && typeof setPipe.results[1] === 'string'
-          ? setPipe.results[1].trim()
-          : '';
-      if (agreedSecret && agreedSecret.length >= 32) {
-        globalThis.__SMADIP_CBT_SESSION_SECRET__ = agreedSecret;
-        return agreedSecret;
+        const generated = crypto.randomBytes(32).toString('hex');
+        const setPipe = await kvPipeline(kv, [
+          ['SET', SESSION_SECRET_KEY, generated, 'NX'],
+          ['GET', SESSION_SECRET_KEY],
+        ]);
+        const agreedSecret =
+          setPipe.ok && typeof setPipe.results[1] === 'string'
+            ? setPipe.results[1].trim()
+            : '';
+        if (agreedSecret && agreedSecret.length >= 32) {
+          globalThis.__SMADIP_CBT_SESSION_SECRET__ = agreedSecret;
+          return agreedSecret;
+        }
+      } catch {
+        // retry
       }
-      // KV is configured but failed transiently: return an ephemeral secret WITHOUT caching it into globalThis
-      // so the next request on this warm instance recovers cleanly from KV.
-      return generated;
-    } catch {
-      return crypto.randomBytes(32).toString('hex');
     }
+    // KV is configured but failed across retries: return ephemeral secret WITHOUT caching into globalThis
+    return crypto.randomBytes(32).toString('hex');
   }
 
   // On non-serverless hosts (local dev / VPS), persist the generated random secret on disk
@@ -3182,7 +3312,7 @@ async function resolveSessionSigningSecret(
   } else if (!(globalThis as Record<string, unknown>).__SMADIP_EPHEMERAL_WARNED__) {
     (globalThis as Record<string, unknown>).__SMADIP_EPHEMERAL_WARNED__ = true;
     console.warn(
-      '[CBT Storage] PERINGATAN PRODUKSI: Serverless Vercel berjalan tanpa KV/Upstash Redis dan tanpa CBT_SESSION_SECRET. Hubungkan Upstash Redis (KV_REST_API_URL/TOKEN) dan atur CBT_SESSION_SECRET di Environment Variables Vercel agar sesi dan data ujian tidak terpecah antar instance.'
+      '[CBT Storage] PERINGATAN PRODUKSI: Serverless Vercel berjalan tanpa KV/Redis dan tanpa CBT_SESSION_SECRET. Hubungkan Redis/KV (KV_REST_API_URL / REDIS_URL) atau atur CBT_SESSION_SECRET di Environment Variables Vercel.'
     );
   }
 
@@ -3203,13 +3333,15 @@ function createSessionToken(
   role: SessionRole,
   sub: string,
   secret: string,
-  sid?: string
+  sid?: string,
+  ks?: boolean
 ): string {
   const claims: SessionClaims = {
     role,
     sub: sub.trim().toUpperCase(),
-    exp: Date.now() + 12 * 60 * 60 * 1000,
+    exp: Date.now() + SESSION_TTL_SECONDS * 1000,
     ...(sid ? { sid } : {}),
+    ...(ks ? { ks: 1 } : {}),
   };
   const payloadB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString(
     'base64url'
@@ -3221,13 +3353,75 @@ function createSessionToken(
   return `${payloadB64}.${sig}`;
 }
 
+async function persistSessionRecordInKv(
+  kv: KvConfig | null,
+  role: SessionRole,
+  sub: string,
+  sid: string
+): Promise<boolean> {
+  if (!kv || !sid) return false;
+  const sessionKey = `${SESSION_KEY_PREFIX}${sid}`;
+  const nowTs = Date.now();
+  const payload = JSON.stringify({
+    role,
+    sub: sub.trim().toUpperCase(),
+    sid,
+    createdAt: nowTs,
+    exp: nowTs + SESSION_TTL_SECONDS * 1000,
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const writePipe = await kvPipeline(kv, [
+      ['SET', sessionKey, payload, 'EX', SESSION_TTL_SECONDS],
+    ]);
+    if (writePipe.ok) return true;
+  }
+  return false;
+}
+
+async function deleteSessionRecordInKv(
+  kv: KvConfig | null,
+  sid?: string
+): Promise<void> {
+  if (!kv || !sid) return;
+  try {
+    await kvPipeline(kv, [['DEL', `${SESSION_KEY_PREFIX}${sid}`]], 3000);
+  } catch {
+    // ignore
+  }
+}
+
+function extractSessionToken(req: any): string {
+  const authHeader = String(
+    req?.headers?.authorization || req?.headers?.Authorization || ''
+  ).trim();
+  const bearerMatch = authHeader.match(/^bearer\s+(.+)$/i);
+  if (bearerMatch && bearerMatch[1]) {
+    return bearerMatch[1].trim();
+  }
+  const customHeader = String(
+    req?.headers?.['x-cbt-session'] || req?.headers?.['X-CBT-Session'] || ''
+  ).trim();
+  if (customHeader) {
+    return customHeader;
+  }
+  const rawCookie = String(req?.headers?.cookie || '');
+  if (rawCookie) {
+    const cookieMatch = rawCookie.match(/(?:^|;\s*)cbt_session=([^;]+)/);
+    if (cookieMatch && cookieMatch[1]) {
+      try {
+        return decodeURIComponent(cookieMatch[1].trim());
+      } catch {
+        return cookieMatch[1].trim();
+      }
+    }
+  }
+  return '';
+}
+
 function verifySessionToken(req: any, secret: string): SessionClaims | null {
   try {
-    const authHeader = String(
-      req?.headers?.authorization || req?.headers?.Authorization || ''
-    ).trim();
-    if (!authHeader.startsWith('Bearer ')) return null;
-    const token = authHeader.slice(7).trim();
+    const token = extractSessionToken(req);
+    if (!token) return null;
     const dotIdx = token.indexOf('.');
     if (dotIdx <= 0) return null;
     const payloadB64 = token.slice(0, dotIdx);
@@ -3256,6 +3450,34 @@ function verifySessionToken(req: any, secret: string): SessionClaims | null {
   }
 }
 
+async function verifyRequestSession(
+  req: any,
+  kv: KvConfig | null,
+  secret: string
+): Promise<SessionClaims | null> {
+  const claims = verifySessionToken(req, secret);
+  if (!claims) return null;
+  if (claims.ks === 1 && claims.sid && kv) {
+    const sessionKey = `${SESSION_KEY_PREFIX}${claims.sid}`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const readPipe = await kvPipeline(kv, [['GET', sessionKey]], 4000);
+      if (readPipe.ok) {
+        const stored = parseKvJsonValue(readPipe.results[0]);
+        if (
+          !stored ||
+          stored.role !== claims.role ||
+          String(stored.sub || '').trim().toUpperCase() !== claims.sub ||
+          (typeof stored.exp === 'number' && stored.exp < Date.now())
+        ) {
+          return null;
+        }
+        return claims;
+      }
+    }
+  }
+  return claims;
+}
+
 function applyCorsHeaders(req: any, res: any): void {
   const origin = String(req?.headers?.origin || '').trim();
   const reqHost = String(
@@ -3270,6 +3492,7 @@ function applyCorsHeaders(req: any, res: any): void {
       const originHost = new URL(origin).host.toLowerCase();
       if (originHost && reqHost && originHost === reqHost) {
         res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
       }
     } catch {
@@ -3277,7 +3500,10 @@ function applyCorsHeaders(req: any, res: any): void {
     }
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-CBT-Session, X-Requested-With'
+  );
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
 }
 
@@ -4398,7 +4624,7 @@ export default async function handler(req: any, res: any) {
   const kv = getKvConfig();
   const engine = kv ? 'vercel-kv' : 'vercel-serverless';
   const sessionSecret = await resolveSessionSigningSecret(kv);
-  const session = verifySessionToken(req, sessionSecret);
+  const session = await verifyRequestSession(req, kv, sessionSecret);
 
   if (req.method === 'GET') {
     const isStreamRequest =
@@ -4415,7 +4641,8 @@ export default async function handler(req: any, res: any) {
       }
 
       const streamDoc =
-        (kv ? await readFromVercelKV(kv) : null) || readFromFileOrMemory();
+        (kv ? await readFromVercelKV(kv, { skipPackagesHash: true }) : null) ||
+        readFromFileOrMemory();
       const initPayload = {
         type: 'connected',
         serverTime: Date.now(),
@@ -4807,6 +5034,7 @@ export default async function handler(req: any, res: any) {
           }
           const sourceKvBaseUrl = `${parsedUrl.protocol}//${parsedUrl.host}`;
           const kvPulled = await readFromVercelKV({
+            kind: 'rest',
             url: sourceKvBaseUrl,
             token: rawSourceTokenOrPass,
           });
@@ -4824,6 +5052,7 @@ export default async function handler(req: any, res: any) {
           if (isUpstashKvUrl && rawSourceTokenOrPass) {
             const sourceKvBaseUrl = `${parsedUrl.protocol}//${parsedUrl.host}`;
             const kvTry = await readFromVercelKV({
+              kind: 'rest',
               url: sourceKvBaseUrl,
               token: rawSourceTokenOrPass,
             });
@@ -5303,7 +5532,20 @@ export default async function handler(req: any, res: any) {
           }
 
           const adminId = String(matchedAdmin.adminId).trim().toUpperCase();
-          const token = createSessionToken('admin', adminId, sessionSecret);
+          const adminSid = crypto.randomBytes(16).toString('hex');
+          const kvSessionSaved = await persistSessionRecordInKv(
+            kv,
+            'admin',
+            adminId,
+            adminSid
+          );
+          const token = createSessionToken(
+            'admin',
+            adminId,
+            sessionSecret,
+            adminSid,
+            kvSessionSaved
+          );
           return res.status(200).json({
             ok: true,
             token,
@@ -5374,7 +5616,20 @@ export default async function handler(req: any, res: any) {
           )
             .trim()
             .toUpperCase();
-          const token = createSessionToken('proctor', sub, sessionSecret);
+          const proctorSid = crypto.randomBytes(16).toString('hex');
+          const kvSessionSaved = await persistSessionRecordInKv(
+            kv,
+            'proctor',
+            sub,
+            proctorSid
+          );
+          const token = createSessionToken(
+            'proctor',
+            sub,
+            sessionSecret,
+            proctorSid,
+            kvSessionSaved
+          );
           return res.status(200).json({
             ok: true,
             token,
@@ -5553,7 +5808,7 @@ export default async function handler(req: any, res: any) {
                 studentExistingDoc.deletedPackageIds,
                 sanitizedLoginAdminSettings
               )
-            : [];
+            : undefined;
           const sanitizedExistingSchedules = sanitizeServerSchedules(
             studentExistingDoc.schedules,
             studentExistingDoc.deletedScheduleIds,
@@ -5622,6 +5877,13 @@ export default async function handler(req: any, res: any) {
               await new Promise((resolve) => setTimeout(resolve, 150));
               nonceWrite = await kvPipeline(kv, nonceWriteCmd);
             }
+            if (!nonceWrite.ok) {
+              return res.status(503).json({
+                ok: false,
+                error:
+                  'Server sedang sibuk saat mencatat sesi login Anda. Silakan coba masuk kembali.',
+              });
+            }
             const cached = globalThis.__SMADIP_CBT_MEM_STORE__;
             if (cached && Array.isArray(cached.participants)) {
               cached.participants = (
@@ -5650,11 +5912,18 @@ export default async function handler(req: any, res: any) {
             ...safeOwnRow
           } = updatedLoginRow;
 
+          const kvSessionSaved = await persistSessionRecordInKv(
+            kv,
+            'student',
+            rowUsername,
+            sessionNonce
+          );
           const token = createSessionToken(
             'student',
             rowUsername,
             sessionSecret,
-            sessionNonce
+            sessionNonce,
+            kvSessionSaved
           );
           return res.status(200).json({
             ok: true,
@@ -5676,6 +5945,17 @@ export default async function handler(req: any, res: any) {
         }
 
         return res.status(400).json({ ok: false, error: 'Role login tidak valid.' });
+      }
+
+      if (action === 'auth_logout') {
+        if (session?.sid) {
+          await deleteSessionRecordInKv(kv, session.sid);
+        }
+        return res.status(200).json({
+          ok: true,
+          engine,
+          serverTime: Date.now(),
+        });
       }
 
       // 2. Server-side Token + Active Status Verification before entering Test Confirmation
@@ -7132,10 +7412,71 @@ export default async function handler(req: any, res: any) {
         if (!reqUsername) {
           return res.status(400).json({ ok: false, error: 'Username wajib diisi.' });
         }
+
+        // Fast scoped KV update via STUDENTS_HASH_KEY (avoids locking or rewriting entire DB)
+        if (kv) {
+          const fastResetResult = await enqueueScopedWrite(reqUsername, () =>
+            withKvScopedLock(kv, `${LOCK_KEY}:student:${reqUsername}`, async () => {
+              const readPipe = await kvPipeline(kv, [
+                ['HGET', STUDENTS_HASH_KEY, reqUsername],
+              ]);
+              if (!readPipe.ok) {
+                return { fallbackFull: true, updatedAt: Date.now(), kvWriteOk: true };
+              }
+              const parsedRow = parseKvJsonValue(readPipe.results[0]) as Record<string, any> | null;
+              if (!parsedRow) {
+                return { fallbackFull: true, updatedAt: Date.now(), kvWriteOk: true };
+              }
+              const nowTs = Date.now();
+              if (!isServerRowLockedByViolation(parsedRow)) {
+                return { fallbackFull: false, updatedAt: nowTs, kvWriteOk: true };
+              }
+              const updatedRow = {
+                ...parsedRow,
+                requestReset: true,
+                loginUpdatedAt: Math.max(
+                  (Number(parsedRow.loginUpdatedAt) || 0) + 1,
+                  nowTs
+                ),
+              };
+              const writePipe = await kvPipeline(kv, [
+                ['HSET', STUDENTS_HASH_KEY, reqUsername, JSON.stringify(updatedRow)],
+                ['SET', META_KEY, JSON.stringify({ updatedAt: nowTs })],
+              ]);
+              if (writePipe.ok) {
+                const cached = globalThis.__SMADIP_CBT_MEM_STORE__;
+                if (cached && Array.isArray(cached.participants)) {
+                  cached.participants = (cached.participants as Record<string, any>[]).map((r) =>
+                    String(r?.username || '').trim().toUpperCase() === reqUsername
+                      ? updatedRow
+                      : r
+                  );
+                  cached.updatedAt = nowTs;
+                }
+              }
+              return { fallbackFull: false, updatedAt: nowTs, kvWriteOk: writePipe.ok };
+            })
+          );
+          if (!fastResetResult.fallbackFull) {
+            if (fastResetResult.kvWriteOk === false) {
+              return res.status(503).json({
+                ok: false,
+                engine,
+                error: 'Gagal mengirim permintaan Reset Login ke server (KV).',
+              });
+            }
+            return res.status(200).json({
+              ok: true,
+              engine,
+              updatedAt: fastResetResult.updatedAt,
+            });
+          }
+        }
+
         const resetResult = await enqueueSerializedWrite(() =>
           withKvDistributedLock(kv, async () => {
             const existing =
-              (kv ? await readFromVercelKV(kv) : null) ||
+              (kv ? await readFromVercelKV(kv, { skipPackagesHash: true }) : null) ||
               readFromFileOrMemory() ||
               {};
             const existingParticipants = Array.isArray(existing.participants)
@@ -7172,6 +7513,8 @@ export default async function handler(req: any, res: any) {
             if (kv) {
               kvWriteOk = await writeToVercelKV(kv, merged, {
                 syncStudentsHash: true,
+                syncResultsHash: false,
+                syncPackagesHash: false,
               });
             }
             return { updatedAt: nowTs, kvWriteOk };
@@ -7193,10 +7536,23 @@ export default async function handler(req: any, res: any) {
 
       // Enforce authenticated session for all storage write mutations
       if (!session) {
+        const missingServerlessSecret = Boolean(
+          !kv &&
+            !(process.env.CBT_SESSION_SECRET || '').trim() &&
+            (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME)
+        );
         return res.status(401).json({
           ok: false,
           engine,
-          error: 'Autentikasi diperlukan untuk mengubah data server.',
+          ...(missingServerlessSecret
+            ? {
+                reason: 'ephemeral_session_secret_missing',
+                error:
+                  'Server Vercel belum memiliki penyimpanan Redis/KV (KV_REST_API_URL / REDIS_URL) atau CBT_SESSION_SECRET, sehingga sesi login terpecah antar instance. Hubungkan Redis/KV atau atur CBT_SESSION_SECRET di Environment Variables Vercel.',
+              }
+            : {
+                error: 'Autentikasi diperlukan untuk mengubah data server.',
+              }),
         });
       }
 

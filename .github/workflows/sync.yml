@@ -4,12 +4,10 @@ on:
   push:
     branches:
       - main
-  workflow_dispatch:
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout kode dari CBTSMADIP-SYNC
         uses: actions/checkout@v4
@@ -18,7 +16,11 @@ jobs:
           persist-credentials: false
 
       - name: Push otomatis ke CBTSMADIP
+        env:
+          PAT: ${{ secrets.SYNC_TOKEN }}
         run: |
           git config user.name "GitHub Action Sync"
           git config user.email "actions@github.com"
-          git push https://x-access-token:${{ secrets.SYNC_TOKEN }}@github.com/shahrurrobby17-stack/CBTSMADIP.git HEAD:main --force
+          git remote remove target 2>/dev/null || true
+          git remote add target https://x-access-token:${PAT}@github.com/shahrurrobby17-stack/CBTSMADIP.git
+          git push target HEAD:main --force

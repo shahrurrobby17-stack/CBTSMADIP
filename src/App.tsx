@@ -57,6 +57,7 @@ import {
   getAuthSessionToken,
   getServerNow,
   hasAuthSessionToken,
+  logoutFromServer,
   onSessionReplaced,
   pullStorageFromUrl,
   reportViolationToServer,
@@ -1549,6 +1550,7 @@ export default function App() {
   const mobileStatusBarBlurTimerRef = useRef<number | null>(null);
   const draftSyncTimerRef = useRef<number | null>(null);
   const lastDraftServerSyncAtRef = useRef<number>(0);
+  const lastViolationLockAtRef = useRef<number>(0);
   const submitRetryTimerRef = useRef<number | null>(null);
   const inFlightSubmissionIdsRef = useRef<Set<string>>(new Set());
   const activeFinishCleanupRef = useRef<(() => void) | null>(null);
@@ -2672,7 +2674,9 @@ export default function App() {
             } else {
               const errDetail =
                 res.status === 401 || res.status === 403
-                  ? 'Sesi login Administrator/Proktor telah berakhir di server (401). Perubahan status dibatalkan — silakan klik Keluar lalu login kembali, kemudian ubah status di Kelompok Tes lagi.'
+                  ? res.reason === 'ephemeral_session_secret_missing' && res.error
+                    ? res.error
+                    : 'Sesi login Administrator/Proktor telah berakhir di server (401). Perubahan status dibatalkan — silakan klik Keluar lalu login kembali, kemudian ubah status di Kelompok Tes lagi.'
                   : res.error ||
                     `Gagal menyimpan perubahan status peserta ke server (Kode ${res.status || 'jaringan'}). Periksa koneksi lalu klik Assign/Unassign ulang.`;
               updateParticipantSyncError(errDetail);
@@ -2794,15 +2798,19 @@ export default function App() {
       };
 
       const dispatchScheduleSave = async () => {
-        const firstRes = await saveVercelStorage(schedulePayload);
-        if (firstRes.ok) return firstRes;
-        if (firstRes.status !== 401 && firstRes.status !== 403) {
-          await new Promise((resolve) => window.setTimeout(resolve, 1500));
-          return saveVercelStorage(schedulePayload);
+        let lastRes = await saveVercelStorage(schedulePayload);
+        if (lastRes.ok) return lastRes;
+        const retryDelays = [600, 1600];
+        for (const delayMs of retryDelays) {
+          if (lastRes.status === 401 || lastRes.status === 403) break;
+          await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+          lastRes = await saveVercelStorage(schedulePayload);
+          if (lastRes.ok) return lastRes;
         }
-        return firstRes;
+        return lastRes;
       };
 
+      const dispatchTimestamp = localNow;
       pendingPushCount.current += 1;
       dispatchScheduleSave()
         .then((res) => {
@@ -2872,7 +2880,7 @@ export default function App() {
             }
             markSyncedSuccess(res.engine);
           } else {
-            if (res.status === 401 || res.status === 403) {
+            if (lastScheduleMutationAtRef.current <= dispatchTimestamp) {
               schedulesRef.current = prev;
               setSchedules(prev);
               try {
@@ -2885,10 +2893,10 @@ export default function App() {
               }
             }
             const errDetail =
-              res.status === 401
+              res.status === 401 || res.status === 403
                 ? 'Sesi login Administrator telah berakhir di server (401). Silakan keluar lalu login kembali, kemudian ubah ulang status jadwal ujian.'
                 : res.error ||
-                  `Gagal menyimpan perubahan jadwal ujian ke server (Kode ${res.status || 'jaringan'}). Periksa koneksi lalu ulangi tindakan Anda.`;
+                  `Gagal menyimpan perubahan jadwal ujian ke server (Kode ${res.status || 'jaringan'}). Perubahan dibatalkan agar tidak berbeda dengan server — periksa koneksi lalu ulangi.`;
             updateParticipantSyncError(errDetail);
             console.warn('[CBT Schedules Sync]', res.status, errDetail);
           }
@@ -3528,7 +3536,9 @@ export default function App() {
                 );
               } else if (!healRes.ok && (healRes.status === 401 || healRes.status === 403)) {
                 updateParticipantSyncError(
-                  'Sesi login Administrator/Proktor telah berakhir di server (401). Silakan klik Keluar lalu login kembali agar perubahan status tersimpan.'
+                  healRes.reason === 'ephemeral_session_secret_missing' && healRes.error
+                    ? healRes.error
+                    : 'Sesi login Administrator/Proktor telah berakhir di server (401). Silakan klik Keluar lalu login kembali agar perubahan status tersimpan.'
                 );
               }
             });
@@ -4791,6 +4801,7 @@ export default function App() {
 
   const lockStudentByViolation = useCallback(
     (reason: string) => {
+      lastViolationLockAtRef.current = Date.now();
       if (draftSyncTimerRef.current) {
         window.clearTimeout(draftSyncTimerRef.current);
         draftSyncTimerRef.current = null;
@@ -6184,6 +6195,13 @@ export default function App() {
         }
         draftSyncTimerRef.current = window.setTimeout(() => {
           draftSyncTimerRef.current = null;
+          if (
+            stageRef.current !== 'exam_running' ||
+            Date.now() - lastViolationLockAtRef.current < 10_000 ||
+            !hasAuthSessionToken()
+          ) {
+            return;
+          }
           lastDraftServerSyncAtRef.current = Date.now();
           handleUpdateParticipants((prev) =>
             prev.map((row) =>
@@ -6216,6 +6234,12 @@ export default function App() {
         draftSyncTimerRef.current = null;
       }
       const nowTs = Date.now();
+      if (
+        stageRef.current !== 'exam_running' ||
+        nowTs - lastViolationLockAtRef.current < 10_000
+      ) {
+        return;
+      }
       if (!hadTimer && (!forceOnLeave || nowTs - lastDraftServerSyncAtRef.current < 10_000)) {
         return;
       }
@@ -6246,12 +6270,18 @@ export default function App() {
       }
     };
     const heartbeatTimer = window.setInterval(() => {
-      if (Date.now() - lastDraftServerSyncAtRef.current < 55_000) return;
+      const nowTs = Date.now();
+      if (
+        stageRef.current !== 'exam_running' ||
+        nowTs - lastViolationLockAtRef.current < 10_000 ||
+        nowTs - lastDraftServerSyncAtRef.current < 55_000
+      ) {
+        return;
+      }
       const cleanUser = participantRef.current?.username?.trim().toUpperCase();
       const currentPkgId =
         effectiveExamPackage?.id || FALLBACK_EMPTY_PACKAGE.id;
       if (!cleanUser || !hasAuthSessionToken()) return;
-      const nowTs = Date.now();
       lastDraftServerSyncAtRef.current = nowTs;
       handleUpdateParticipants((prev) =>
         prev.map((row) =>
@@ -6874,6 +6904,7 @@ export default function App() {
         )
       );
     }
+    void logoutFromServer();
     clearAuthSessionToken();
     setLatestExamSummary(null);
     setExamSubmissionError(null);
@@ -6886,6 +6917,7 @@ export default function App() {
   if (stage === 'proctor_dashboard') {
     const handleExitProctorToLogin = () => {
       cancelAuthSpinner();
+      void logoutFromServer();
       clearAuthSessionToken();
       setStage('login');
     };
@@ -6937,6 +6969,7 @@ export default function App() {
   if (stage === 'admin_dashboard') {
     const handleExitAdminToLogin = () => {
       cancelAuthSpinner();
+      void logoutFromServer();
       clearAuthSessionToken();
       setStage('login');
     };

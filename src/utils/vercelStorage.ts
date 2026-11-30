@@ -232,7 +232,12 @@ function buildAuthHeaders(
       : authSessionToken;
   return {
     Accept: 'application/json',
-    ...(effectiveToken ? { Authorization: `Bearer ${effectiveToken}` } : {}),
+    ...(effectiveToken
+      ? {
+          Authorization: `Bearer ${effectiveToken}`,
+          'X-CBT-Session': effectiveToken,
+        }
+      : {}),
     ...(extra || {}),
   };
 }
@@ -344,6 +349,36 @@ export async function authenticateWithServer(
     return attemptLogin();
   }
   return firstAttempt;
+}
+
+export async function logoutFromServer(
+  overrideToken?: string | null
+): Promise<void> {
+  const effectiveToken =
+    overrideToken && overrideToken.trim()
+      ? overrideToken.trim()
+      : authSessionToken;
+  if (!effectiveToken) return;
+  try {
+    await fetchWithTimeout(
+      '/api/storage',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(
+          { 'Content-Type': 'application/json' },
+          effectiveToken
+        ),
+        body: JSON.stringify({
+          action: 'auth_logout',
+          schemaVersion: 3,
+        }),
+        keepalive: true,
+      },
+      5_000
+    );
+  } catch {
+    // Best-effort revocation; local session token is still cleared immediately
+  }
 }
 
 export async function verifyExamEntryWithServer(params: {

@@ -4242,15 +4242,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       return m;
     });
 
-    if (
-      addedMapels.length === 0 &&
-      addedPackages.length === 0 &&
-      !hasReactivatedInactiveMapel &&
-      reactivatedNames.size === 0
-    ) {
-      return 0;
-    }
-
     const nextDeletedNames = (
       Array.isArray(appConfig.deletedMapelNames)
         ? appConfig.deletedMapelNames
@@ -4274,6 +4265,16 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       (Array.isArray(appConfig.deletedMapelCodes)
         ? appConfig.deletedMapelCodes.length
         : 0);
+
+    if (
+      addedMapels.length === 0 &&
+      addedPackages.length === 0 &&
+      !hasReactivatedInactiveMapel &&
+      !deletedNamesChanged &&
+      !deletedCodesChanged
+    ) {
+      return 0;
+    }
 
     if (
       addedMapels.length > 0 ||
