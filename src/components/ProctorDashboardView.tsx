@@ -1617,6 +1617,48 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
     );
   };
 
+  const handleResetAllLoginParticipants = () => {
+    const needsAnyReset = participants.some(
+      (r) =>
+        r.loginState !== 'Belum Login' ||
+        isParticipantLockedByViolation(r) ||
+        Boolean(r.requestReset) ||
+        Boolean(r.violationReason || r.violationTimestamp || r.examStartedAt)
+    );
+    if (!needsAnyReset) {
+      showNotice(
+        'Seluruh peserta sudah dalam status Belum Login dan tidak ada sesi yang perlu di-reset.'
+      );
+      return;
+    }
+    const nowTs = Math.max(getServerNow(), Date.now());
+    let resetCount = 0;
+    setParticipants((prev) =>
+      prev.map((r) => {
+        const needsReset =
+          r.loginState !== 'Belum Login' ||
+          isParticipantLockedByViolation(r) ||
+          Boolean(r.requestReset) ||
+          Boolean(r.violationReason || r.violationTimestamp || r.examStartedAt);
+        if (!needsReset) return r;
+        resetCount += 1;
+        const resetTs = Math.max(
+          nowTs,
+          (r.violationTimestamp || 0) + 1000,
+          (r.lastResetAt || 0) + 1,
+          (r.loginUpdatedAt || 0) + 1
+        );
+        return buildResetParticipantRowPatch(r, resetTs, {
+          packages,
+          resultsHistory,
+        });
+      })
+    );
+    showNotice(
+      `Berhasil mereset sesi login untuk ${resetCount > 0 ? `${resetCount} peserta` : 'semua peserta'}. Seluruh peserta kini dapat login kembali.`
+    );
+  };
+
   const displayPackages = useMemo(() => {
     let currentMapelList: any[] = [...DEFAULT_MAPEL_LIST];
     const deletedCodesSet = new Set<string>();
@@ -4217,19 +4259,40 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
                           p.loginState === 'Terkunci (Pelanggaran)' ||
                           (typeof p.violationCount === 'number' && p.violationCount > 0)
                       ).length;
+                      const resetLoginTotalCount = participants.filter(
+                        (p) =>
+                          p.loginState !== 'Belum Login' ||
+                          isParticipantLockedByViolation(p) ||
+                          Boolean(p.requestReset) ||
+                          Boolean(p.violationReason || p.violationTimestamp || p.examStartedAt)
+                      ).length;
                       return (
-                        <button
-                          type="button"
-                          onClick={handleResetAllViolations}
-                          className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
-                          title="Reset seluruh catatan dan hitungan pelanggaran (kembali ke 0/6)"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>
-                            Reset Pelanggaran
-                            {violationTotalCount > 0 ? ` (${violationTotalCount})` : ''}
-                          </span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleResetAllViolations}
+                            className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                            title="Reset seluruh catatan dan hitungan pelanggaran (kembali ke 0/6)"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>
+                              Reset Pelanggaran
+                              {violationTotalCount > 0 ? ` (${violationTotalCount})` : ''}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleResetAllLoginParticipants}
+                            className="px-3.5 py-1.5 rounded-lg bg-[#f04452] hover:bg-[#d93240] text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                            title="Reset sesi login seluruh peserta agar dapat login kembali"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>
+                              Reset Login Semua Peserta
+                              {resetLoginTotalCount > 0 ? ` (${resetLoginTotalCount})` : ''}
+                            </span>
+                          </button>
+                        </>
                       );
                     })()}
                     <button

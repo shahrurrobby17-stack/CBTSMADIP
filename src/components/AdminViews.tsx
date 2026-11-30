@@ -6218,59 +6218,121 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           p.loginState === 'Terkunci (Pelanggaran)' ||
                           (typeof p.violationCount === 'number' && p.violationCount > 0)
                       ).length;
+                      const resetLoginTotalCount = participants.filter(
+                        (p) =>
+                          p.loginState !== 'Belum Login' ||
+                          isParticipantLockedByViolation(p) ||
+                          Boolean(p.requestReset) ||
+                          Boolean(p.violationReason || p.violationTimestamp || p.examStartedAt)
+                      ).length;
                       return (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (violationTotalCount === 0) {
-                              showNotice(
-                                'Tidak ada catatan pelanggaran peserta yang perlu di-reset saat ini.'
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (violationTotalCount === 0) {
+                                showNotice(
+                                  'Tidak ada catatan pelanggaran peserta yang perlu di-reset saat ini.'
+                                );
+                                return;
+                              }
+                              const nowTs = Date.now();
+                              setParticipants((prev) =>
+                                prev.map((row) => {
+                                  const hasViolation =
+                                    isParticipantLockedByViolation(row) ||
+                                    Boolean(row.requestReset) ||
+                                    row.loginState === 'Terkunci (Pelanggaran)' ||
+                                    (typeof row.violationCount === 'number' &&
+                                      row.violationCount > 0) ||
+                                    Boolean(row.violationReason || row.violationTimestamp);
+                                  if (!hasViolation) return row;
+                                  const resetTs = Math.max(
+                                    nowTs,
+                                    (row.violationTimestamp || 0) + 1000,
+                                    (row.lastResetAt || 0) + 1,
+                                    (row.violationResetAt || 0) + 1,
+                                    (row.loginUpdatedAt || 0) + 1
+                                  );
+                                  return buildResetParticipantRowPatch(
+                                    row,
+                                    resetTs,
+                                    {
+                                      clearViolationCount: true,
+                                      onlyResetStateIfLocked: true,
+                                      packages,
+                                      resultsHistory,
+                                    }
+                                  );
+                                })
                               );
-                              return;
-                            }
-                            const nowTs = Date.now();
-                            setParticipants((prev) =>
-                              prev.map((row) => {
-                                const hasViolation =
-                                  isParticipantLockedByViolation(row) ||
-                                  Boolean(row.requestReset) ||
-                                  row.loginState === 'Terkunci (Pelanggaran)' ||
-                                  (typeof row.violationCount === 'number' &&
-                                    row.violationCount > 0) ||
-                                  Boolean(row.violationReason || row.violationTimestamp);
-                                if (!hasViolation) return row;
-                                const resetTs = Math.max(
-                                  nowTs,
-                                  (row.violationTimestamp || 0) + 1000,
-                                  (row.lastResetAt || 0) + 1,
-                                  (row.violationResetAt || 0) + 1,
-                                  (row.loginUpdatedAt || 0) + 1
+                              showNotice(
+                                `Berhasil mereset pelanggaran untuk ${violationTotalCount} peserta. Hitungan pelanggaran kembali ke 0/6.`
+                              );
+                            }}
+                            className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                            title="Reset seluruh catatan dan hitungan pelanggaran peserta (kembali ke 0/6)"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>
+                              Reset Pelanggaran
+                              {violationTotalCount > 0 ? ` (${violationTotalCount})` : ''}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (resetLoginTotalCount === 0) {
+                                showNotice(
+                                  'Seluruh peserta sudah dalam status Belum Login dan tidak ada sesi yang perlu di-reset.'
                                 );
-                                return buildResetParticipantRowPatch(
-                                  row,
-                                  resetTs,
-                                  {
-                                    clearViolationCount: true,
-                                    onlyResetStateIfLocked: true,
-                                    packages,
-                                    resultsHistory,
-                                  }
-                                );
-                              })
-                            );
-                            showNotice(
-                              `Berhasil mereset pelanggaran untuk ${violationTotalCount} peserta. Hitungan pelanggaran kembali ke 0/6.`
-                            );
-                          }}
-                          className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
-                          title="Reset seluruh catatan dan hitungan pelanggaran peserta (kembali ke 0/6)"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>
-                            Reset Pelanggaran
-                            {violationTotalCount > 0 ? ` (${violationTotalCount})` : ''}
-                          </span>
-                        </button>
+                                return;
+                              }
+                              const nowTs = Date.now();
+                              let resetCount = 0;
+                              setParticipants((prev) =>
+                                prev.map((row) => {
+                                  const needsReset =
+                                    row.loginState !== 'Belum Login' ||
+                                    isParticipantLockedByViolation(row) ||
+                                    Boolean(row.requestReset) ||
+                                    Boolean(
+                                      row.violationReason ||
+                                        row.violationTimestamp ||
+                                        row.examStartedAt
+                                    );
+                                  if (!needsReset) return row;
+                                  resetCount += 1;
+                                  const resetTs = Math.max(
+                                    nowTs,
+                                    (row.violationTimestamp || 0) + 1000,
+                                    (row.lastResetAt || 0) + 1,
+                                    (row.loginUpdatedAt || 0) + 1
+                                  );
+                                  return buildResetParticipantRowPatch(
+                                    row,
+                                    resetTs,
+                                    {
+                                      packages,
+                                      resultsHistory,
+                                    }
+                                  );
+                                })
+                              );
+                              showNotice(
+                                `Berhasil mereset sesi login untuk ${resetCount > 0 ? `${resetCount} peserta` : 'semua peserta'}. Seluruh peserta kini dapat login kembali.`
+                              );
+                            }}
+                            className="px-3.5 py-1.5 rounded-lg bg-[#f04452] hover:bg-[#d93240] text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                            title="Reset sesi login seluruh peserta agar dapat login kembali"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>
+                              Reset Login Semua Peserta
+                              {resetLoginTotalCount > 0 ? ` (${resetLoginTotalCount})` : ''}
+                            </span>
+                          </button>
+                        </>
                       );
                     })()}
                     <button
