@@ -715,6 +715,7 @@ interface AdminDashboardViewProps {
   adminSettings?: Record<string, any>;
   onUpdateAdminSettings?: (nextCfg: Record<string, any>) => void;
   storageEngine?: 'vercel-kv' | 'vercel-serverless' | 'local';
+  storageBackend?: 'supabase' | 'redis' | 'local';
   ephemeralStorageWarning?: boolean;
   kvQuotaWarning?: string;
   onDismissKvQuotaWarning?: () => void;
@@ -723,6 +724,10 @@ interface AdminDashboardViewProps {
   onPullStorage?: (
     targetUrl?: string,
     sourceToken?: string
+  ) => Promise<{ ok: boolean; message: string }>;
+  onExportFullBackup?: () => void;
+  onImportFullBackup?: (
+    backupData: Record<string, any>
   ) => Promise<{ ok: boolean; message: string }>;
   onLogoutAdmin: () => void;
 }
@@ -983,12 +988,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   adminSettings: externalAdminSettings,
   onUpdateAdminSettings,
   storageEngine = 'vercel-serverless',
+  storageBackend = 'local',
   ephemeralStorageWarning = false,
   kvQuotaWarning = '',
   onDismissKvQuotaWarning,
   lastSyncedLabel = 'Tersimpan Otomatis',
   onForceSyncStorage,
   onPullStorage,
+  onExportFullBackup,
+  onImportFullBackup,
   onLogoutAdmin,
 }) => {
   // Default view is 'kelompok_tes' to match the user's attached screenshot 100%
@@ -1008,6 +1016,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }
   });
   const [isPullingStorage, setIsPullingStorage] = useState<boolean>(false);
+  const [isImportingBackup, setIsImportingBackup] = useState<boolean>(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
@@ -2425,6 +2434,27 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const showNotice = (msg: string) => {
     setToastMsg(msg);
     setTimeout(() => setToastMsg(''), 2600);
+  };
+
+  const handleFullBackupFileSelect = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onImportFullBackup) return;
+    setIsImportingBackup(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, any>;
+      const res = await onImportFullBackup(parsed);
+      showNotice(res.message);
+    } catch {
+      showNotice(
+        'Gagal membaca file backup JSON. Pastikan file berasal dari tombol Backup Lengkap (.json).'
+      );
+    } finally {
+      setIsImportingBackup(false);
+    }
   };
 
   const filteredRows = useMemo(() => {
@@ -4583,7 +4613,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
               <div className="flex-1 text-xs leading-relaxed space-y-1">
                 <div className="font-bold text-rose-950">
-                  Peringatan Koneksi / Kuota Database Redis (Upstash)
+                  {storageBackend === 'supabase'
+                    ? 'Peringatan Koneksi / Tabel Database Supabase'
+                    : 'Peringatan Koneksi / Kuota Database Redis (Upstash)'}
                 </div>
                 <p>{kvQuotaWarning}</p>
               </div>
@@ -4603,10 +4635,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div className="text-xs leading-relaxed space-y-1">
                 <div className="font-bold text-amber-950">
-                  Peringatan Penyimpanan Produksi: Database Redis (Vercel KV / Upstash) Belum Terhubung
+                  Peringatan Penyimpanan Produksi: Database Cloud (Supabase / Redis) Belum Terhubung
                 </div>
                 <p>
-                  Aplikasi sedang berjalan pada memori serverless sementara sehingga data peserta, bank soal, dan status sesi dapat terpecah antar perangkat saat ujian serentak. Hubungkan database <strong>Upstash Redis</strong> di tab <strong>Storage</strong> dashboard Vercel (mengisi <code className="font-mono bg-amber-100 px-1 rounded">KV_REST_API_URL</code> / <code className="font-mono bg-amber-100 px-1 rounded">UPSTASH_REDIS_REST_URL</code> dan token-nya), lalu Redeploy.
+                  Aplikasi sedang berjalan pada memori serverless sementara sehingga data peserta, bank soal, dan status sesi dapat terpecah antar perangkat saat ujian serentak. Hubungkan database <strong>Supabase</strong> (<code className="font-mono bg-amber-100 px-1 rounded">SUPABASE_URL</code> + <code className="font-mono bg-amber-100 px-1 rounded">SUPABASE_SERVICE_ROLE_KEY</code>) atau <strong>Redis</strong> di Environment Variables Vercel, lalu Redeploy.
                 </p>
               </div>
             </div>
@@ -5234,12 +5266,16 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       {storageEngine === 'vercel-kv' ? (
                         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-100 text-emerald-700 text-[11px] font-bold">
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Vercel KV / Upstash Redis Terhubung</span>
+                          <span>
+                            {storageBackend === 'supabase'
+                              ? 'Supabase Cloud Terhubung'
+                              : 'Vercel KV / Upstash Redis Terhubung'}
+                          </span>
                         </span>
                       ) : ephemeralStorageWarning ? (
                         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[11px] font-bold border border-amber-200">
                           <AlertCircle className="w-3.5 h-3.5" />
-                          <span>Serverless Sementara (Belum Ada Redis)</span>
+                          <span>Serverless Sementara (Belum Ada Database)</span>
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-100 text-emerald-700 text-[11px] font-bold">
@@ -5249,24 +5285,59 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       )}
                     </div>
                     <p className="mt-1 text-xs text-slate-500">
-                      Seluruh data Jadwal Ujian, Daftar Proktor, Daftar Peserta, Kelompok Tes, Bank Soal, Token Aktif, dan Laporan Nilai tersimpan otomatis di Vercel Storage ({lastSyncedLabel}).
+                      Seluruh data Jadwal Ujian, Daftar Proktor, Daftar Peserta, Kelompok Tes, Bank Soal, Token Aktif, dan Laporan Nilai tersimpan otomatis di Database Cloud ({lastSyncedLabel}).
                     </p>
                   </div>
-                  {onForceSyncStorage && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onForceSyncStorage();
-                        showNotice(
-                          'Data sistem berhasil disinkronkan ke Penyimpanan Vercel!'
-                        );
-                      }}
-                      className="shrink-0 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0095ff] hover:bg-[#007acc] text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Sinkronkan ke Vercel</span>
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onExportFullBackup && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onExportFullBackup();
+                          showNotice(
+                            'File backup lengkap (Bank Soal, Peserta, Jadwal, Nilai) berhasil diunduh!'
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
+                        title="Unduh cadangan lengkap semua Bank Soal, Peserta, Proktor, Jadwal, dan Nilai dalam satu file JSON"
+                      >
+                        <Archive className="w-3.5 h-3.5 text-[#001a6e]" />
+                        <span>Backup Lengkap (.json)</span>
+                      </button>
+                    )}
+                    {onImportFullBackup && (
+                      <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold shadow-2xs transition-colors cursor-pointer">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>
+                          {isImportingBackup
+                            ? 'Memulihkan...'
+                            : 'Restore Backup (.json)'}
+                        </span>
+                        <input
+                          type="file"
+                          accept=".json,application/json"
+                          disabled={isImportingBackup}
+                          onChange={handleFullBackupFileSelect}
+                          className="hidden"
+                        />
+                      </label>
+                    )}
+                    {onForceSyncStorage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onForceSyncStorage();
+                          showNotice(
+                            'Data sistem berhasil disinkronkan ke Penyimpanan Cloud!'
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0095ff] hover:bg-[#007acc] text-white text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Sinkronkan ke Server</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Kolom URL & Tombol Tarik Data Storage (Migrasi Server 1 ke Server 2) */}
@@ -7957,14 +8028,46 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     Konfigurasi parameter pelaksanaan Sumatif Akhir Semester, aturan anti-curang, dan sinkronisasi server.
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {onExportFullBackup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onExportFullBackup();
+                        showNotice(
+                          'File backup lengkap (Bank Soal, Peserta, Jadwal, Nilai) berhasil diunduh!'
+                        );
+                      }}
+                      className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-blue-200 text-[#001a6e] bg-blue-50 hover:bg-blue-100 flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
+                    >
+                      <Archive className="w-3.5 h-3.5" />
+                      Backup Lengkap (.json)
+                    </button>
+                  )}
+                  {onImportFullBackup && (
+                    <label className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-emerald-300 text-emerald-800 bg-emerald-50 hover:bg-emerald-100 flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>
+                        {isImportingBackup
+                          ? 'Memulihkan...'
+                          : 'Restore Backup (.json)'}
+                      </span>
+                      <input
+                        type="file"
+                        accept=".json,application/json"
+                        disabled={isImportingBackup}
+                        onChange={handleFullBackupFileSelect}
+                        className="hidden"
+                      />
+                    </label>
+                  )}
                   <button
                     type="button"
                     onClick={handleExportSettings}
                     className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 text-slate-700 bg-white hover:bg-slate-50 flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Ekspor JSON
+                    Ekspor Pengaturan
                   </button>
                 </div>
               </div>
@@ -9404,7 +9507,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     <div className="p-3 bg-white border border-slate-200 rounded-lg">
                       <span className="text-[11px] text-slate-500 block">Storage Engine</span>
                       <span className="font-bold text-slate-800 uppercase font-mono">
-                        {storageEngine}
+                        {storageBackend === 'supabase'
+                          ? 'SUPABASE POSTGRESQL'
+                          : storageBackend === 'redis'
+                          ? 'UPSTASH REDIS / KV'
+                          : storageEngine}
                       </span>
                     </div>
                     <div className="p-3 bg-white border border-slate-200 rounded-lg">

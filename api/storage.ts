@@ -3,12 +3,20 @@ import fs from 'fs';
 import path from 'path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import IORedis from 'ioredis';
+import pg from 'pg';
 
 type RedisClientInstance = InstanceType<typeof IORedis>;
 const RedisCtor: typeof IORedis =
   typeof IORedis === 'function'
     ? IORedis
     : ((IORedis as unknown as { default?: typeof IORedis }).default ?? IORedis);
+
+type PgPoolInstance = InstanceType<typeof pg.Pool>;
+const PgPoolCtor: typeof pg.Pool =
+  typeof pg?.Pool === 'function'
+    ? pg.Pool
+    : ((pg as unknown as { default?: { Pool?: typeof pg.Pool } })?.default?.Pool ??
+      pg.Pool);
 
 const STORAGE_KEY = 'smadip_cbt_vercel_storage_v1';
 const STUDENTS_HASH_KEY = 'smadip_cbt_vercel_students_v1';
@@ -21,8 +29,9 @@ const LOCK_KEY = 'smadip_cbt_vercel_lock_v1';
 const SESSION_SECRET_KEY = 'smadip_cbt_internal_session_secret_v1';
 const SESSION_KEY_PREFIX = 'smadip_cbt_session:';
 const SESSION_TTL_SECONDS = 12 * 60 * 60;
+const SUPABASE_KV_TABLE = 'cbt_kv_store';
 
-// Global in-memory cache, write mutex, Redis clients, and ephemeral session secret fallback across warm serverless invocations
+// Global in-memory cache, write mutex, Redis/Postgres clients, and ephemeral session secret fallback across warm serverless invocations
 declare global {
   // eslint-disable-next-line no-var
   var __SMADIP_CBT_MEM_STORE__: Record<string, unknown> | null | undefined;
@@ -34,6 +43,10 @@ declare global {
   var __SMADIP_CBT_SESSION_SECRET__: string | undefined;
   // eslint-disable-next-line no-var
   var __SMADIP_CBT_REDIS_CLIENTS__: Map<string, RedisClientInstance> | undefined;
+  // eslint-disable-next-line no-var
+  var __SMADIP_CBT_PG_POOLS__: Map<string, PgPoolInstance> | undefined;
+  // eslint-disable-next-line no-var
+  var __SMADIP_CBT_SUPABASE_SCHEMA_READY__: Set<string> | undefined;
 }
 
 const DEFAULT_DEMO_PARTICIPANT_IDS = new Set([
@@ -804,11 +817,97 @@ function getLocalFilePath(): string {
   }
 }
 
+type StorageBackendName = 'supabase' | 'redis' | 'local';
+
 type KvConfig =
+  | {
+      kind: 'supabase-rest';
+      url: string;
+      serviceKey: string;
+      postgresUrl?: string;
+      tableName: string;
+    }
+  | {
+      kind: 'postgres';
+      url: string;
+      tableName: string;
+    }
   | { kind: 'rest'; url: string; token: string }
   | { kind: 'redis'; url: string };
 
+function getStorageBackendName(kv: KvConfig | null): StorageBackendName {
+  if (!kv) return 'local';
+  if (kv.kind === 'supabase-rest' || kv.kind === 'postgres') {
+    return 'supabase';
+  }
+  return 'redis';
+}
+
+function resolvePostgresConnectionUrl(): string {
+  const candidates = [
+    process.env.SUPABASE_DB_URL,
+    process.env.POSTGRES_URL,
+    process.env.POSTGRES_URL_NON_POOLING,
+    process.env.POSTGRES_PRISMA_URL,
+    process.env.DATABASE_URL,
+  ];
+  for (const raw of candidates) {
+    const val = String(raw || '').trim();
+    if (/^postgres(ql)?:\/\//i.test(val)) {
+      return val;
+    }
+  }
+  const envKeys = Object.keys(process.env);
+  for (const key of envKeys) {
+    if (
+      !key.endsWith('_POSTGRES_URL') &&
+      !key.endsWith('_POSTGRES_URL_NON_POOLING') &&
+      !key.endsWith('_DATABASE_URL')
+    ) {
+      continue;
+    }
+    const val = String(process.env[key] || '').trim();
+    if (/^postgres(ql)?:\/\//i.test(val)) {
+      return val;
+    }
+  }
+  return '';
+}
+
 function getKvConfig(): KvConfig | null {
+  const preferredProvider = String(process.env.STORAGE_PROVIDER || '')
+    .trim()
+    .toLowerCase();
+
+  if (preferredProvider !== 'redis') {
+    const rawSupabaseUrl = String(
+      process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || ''
+    ).trim();
+    const rawSupabaseKey = String(
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+        process.env.SUPABASE_SECRET_KEY ||
+        ''
+    ).trim();
+    const postgresUrl = resolvePostgresConnectionUrl();
+
+    if (/^https?:\/\//i.test(rawSupabaseUrl) && rawSupabaseKey) {
+      return {
+        kind: 'supabase-rest',
+        url: rawSupabaseUrl.replace(/\/$/, ''),
+        serviceKey: rawSupabaseKey,
+        ...(postgresUrl ? { postgresUrl } : {}),
+        tableName: SUPABASE_KV_TABLE,
+      };
+    }
+    if (postgresUrl) {
+      return {
+        kind: 'postgres',
+        url: postgresUrl,
+        tableName: SUPABASE_KV_TABLE,
+      };
+    }
+  }
+
   const directPairs: Array<[string | undefined, string | undefined]> = [
     [process.env.KV_REST_API_URL, process.env.KV_REST_API_TOKEN],
     [
@@ -978,6 +1077,7 @@ async function fetchWithTimeout(
 
 type KvErrorKind =
   | 'quota_exceeded'
+  | 'schema_missing'
   | 'readonly'
   | 'auth'
   | 'connection'
@@ -990,6 +1090,7 @@ interface KvFailureInfo {
 }
 
 interface KvRequestDiagnostics {
+  backend?: StorageBackendName;
   failure?: KvFailureInfo;
   secretResolutionFailed?: boolean;
 }
@@ -1007,15 +1108,26 @@ function classifyKvError(
   const msg = String(rawMessage || '').trim();
   const lower = msg.toLowerCase();
   if (
+    /pgrst205|42p01|could not find the table|relation .*cbt_kv_store.* does not exist/i.test(
+      lower
+    )
+  ) {
+    return {
+      kind: 'schema_missing',
+      httpStatus,
+      message: msg || 'Supabase table cbt_kv_store does not exist yet',
+    };
+  }
+  if (
     httpStatus === 429 ||
-    /max daily|max monthly|max request|bandwidth|limit exceeded|quota|too many requests|rate limit|command limit|daily request|monthly.*limit/i.test(
+    /max daily|max monthly|max request|bandwidth|limit exceeded|quota|too many requests|rate limit|command limit|daily request|monthly.*limit|fixed plan|plan limits?|reached current|auto upgrade|upgrade manually|usage limit|project is paused|exceeded.*egress/i.test(
       lower
     )
   ) {
     return {
       kind: 'quota_exceeded',
       httpStatus,
-      message: msg || 'Upstash Redis quota/bandwidth limit exceeded',
+      message: msg || 'Database quota/bandwidth limit exceeded',
     };
   }
   if (
@@ -1026,18 +1138,20 @@ function classifyKvError(
     return {
       kind: 'readonly',
       httpStatus,
-      message: msg || 'Redis is read-only or out of memory',
+      message: msg || 'Database is read-only or out of memory',
     };
   }
   if (
     httpStatus === 401 ||
     httpStatus === 403 ||
-    /wrongpass|noauth|invalid token|unauthorized|forbidden/i.test(lower)
+    /wrongpass|noauth|invalid token|invalid api key|jwt|unauthorized|forbidden/i.test(
+      lower
+    )
   ) {
     return {
       kind: 'auth',
       httpStatus,
-      message: msg || 'Redis authentication failed',
+      message: msg || 'Database authentication failed',
     };
   }
   if (
@@ -1048,13 +1162,13 @@ function classifyKvError(
     return {
       kind: 'connection',
       httpStatus,
-      message: msg || 'Redis connection error',
+      message: msg || 'Database connection error',
     };
   }
   return {
     kind: 'unknown',
     httpStatus,
-    message: msg || (httpStatus ? `HTTP ${httpStatus}` : 'Redis command error'),
+    message: msg || (httpStatus ? `HTTP ${httpStatus}` : 'Database command error'),
   };
 }
 
@@ -1062,6 +1176,7 @@ function recordKvFailure(info: KvFailureInfo): void {
   const diag = getCurrentKvDiag();
   if (!diag) return;
   const priority: Record<KvErrorKind, number> = {
+    schema_missing: 6,
     quota_exceeded: 5,
     readonly: 4,
     auth: 3,
@@ -1084,27 +1199,42 @@ function buildKvErrorPayload(
   status: number;
   body: Record<string, unknown>;
 } {
+  const backend = getCurrentKvDiag()?.backend || 'redis';
+  const isSupabase = backend === 'supabase';
   const kind = failure?.kind || 'unknown';
   const quotaExceeded = kind === 'quota_exceeded';
-  let userMsg = fallbackMessage || 'Terjadi gangguan pada database Redis (Upstash).';
-  if (quotaExceeded) {
+  let userMsg =
+    fallbackMessage ||
+    (isSupabase
+      ? 'Terjadi gangguan pada database Supabase.'
+      : 'Terjadi gangguan pada database Redis (Upstash).');
+
+  if (kind === 'schema_missing') {
     userMsg =
-      'Kuota / Bandwidth database Redis (Upstash) telah habis (Limit Exceeded). Buat database Redis baru di Vercel Marketplace, hubungkan ke project, lalu klik Redeploy di Vercel.';
+      'Tabel "cbt_kv_store" belum ada di Supabase. Buka SQL Editor di Dashboard Supabase lalu jalankan: CREATE TABLE IF NOT EXISTS public.cbt_kv_store (key TEXT NOT NULL, field TEXT NOT NULL DEFAULT \'\', value TEXT NOT NULL, expires_at BIGINT NULL, updated_at BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (key, field)); ALTER TABLE public.cbt_kv_store ENABLE ROW LEVEL SECURITY;';
+  } else if (quotaExceeded) {
+    userMsg = isSupabase
+      ? 'Kuota / status project Supabase sedang terbatas atau paused. Periksa dashboard Supabase Anda lalu muat ulang halaman.'
+      : 'Kuota / Bandwidth database Redis (Upstash) telah habis (Limit Exceeded). Ganti ke Supabase atau buat database Redis baru di Vercel, hapus variable KV_REST_API_* / UPSTASH_REDIS_* lama, lalu klik Redeploy.';
   } else if (kind === 'readonly') {
-    userMsg =
-      'Database Redis (Upstash) saat ini hanya-baca (Read-Only / penuh). Periksa status Redis di Upstash atau hubungkan database Redis baru lalu Redeploy.';
+    userMsg = isSupabase
+      ? 'Database Supabase saat ini hanya-baca atau kehabisan kapasitas penyimpanan.'
+      : 'Database Redis (Upstash) saat ini hanya-baca (Read-Only / penuh). Periksa status Redis di Upstash atau hubungkan database baru lalu Redeploy.';
   } else if (kind === 'auth') {
-    userMsg =
-      'Kredensial/Token database Redis ditolak (Unauthorized). Periksa Environment Variables Redis di Vercel lalu Redeploy.';
+    userMsg = isSupabase
+      ? 'Kredensial Supabase ditolak (Unauthorized). Periksa SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di Environment Variables Vercel lalu Redeploy.'
+      : 'Kredensial/Token database Redis ditolak (Unauthorized). Periksa Environment Variables di Vercel (hapus variable Redis lama jika memakai database baru) lalu Redeploy.';
   } else if (kind === 'connection') {
-    userMsg =
-      'Tidak dapat terhubung ke database Redis (Upstash) karena timeout atau gangguan koneksi server. Silakan coba beberapa saat lagi.';
+    userMsg = isSupabase
+      ? 'Tidak dapat terhubung ke server database Supabase karena timeout atau gangguan koneksi. Silakan coba beberapa saat lagi.'
+      : 'Tidak dapat terhubung ke database Redis (Upstash) karena timeout atau gangguan koneksi server. Silakan coba beberapa saat lagi.';
   }
   return {
     status: quotaExceeded ? 429 : 503,
     body: {
       ok: false,
       engine,
+      storageBackend: backend,
       kvError: true,
       kvErrorKind: kind,
       quotaExceeded,
@@ -1115,11 +1245,734 @@ function buildKvErrorPayload(
   };
 }
 
+function getPgPool(postgresUrl: string): PgPoolInstance {
+  if (!globalThis.__SMADIP_CBT_PG_POOLS__) {
+    globalThis.__SMADIP_CBT_PG_POOLS__ = new Map<string, PgPoolInstance>();
+  }
+  const existing = globalThis.__SMADIP_CBT_PG_POOLS__.get(postgresUrl);
+  if (existing) return existing;
+  const isLocal =
+    /localhost|127\.0\.0\.1/i.test(postgresUrl) &&
+    !/sslmode=require/i.test(postgresUrl);
+  const pool = new PgPoolCtor({
+    connectionString: postgresUrl,
+    max: 3,
+    idleTimeoutMillis: 15_000,
+    connectionTimeoutMillis: 4_000,
+    ...(isLocal ? {} : { ssl: { rejectUnauthorized: false } }),
+  });
+  pool.on('error', () => {
+    // Prevent unhandled pool errors from crashing serverless workers
+  });
+  globalThis.__SMADIP_CBT_PG_POOLS__.set(postgresUrl, pool);
+  return pool;
+}
+
+async function ensureSupabaseSchemaViaPg(
+  postgresUrl: string,
+  tableName = SUPABASE_KV_TABLE
+): Promise<boolean> {
+  if (!postgresUrl) return false;
+  if (!globalThis.__SMADIP_CBT_SUPABASE_SCHEMA_READY__) {
+    globalThis.__SMADIP_CBT_SUPABASE_SCHEMA_READY__ = new Set<string>();
+  }
+  const cacheKey = `${postgresUrl}::${tableName}`;
+  if (globalThis.__SMADIP_CBT_SUPABASE_SCHEMA_READY__.has(cacheKey)) {
+    return true;
+  }
+  try {
+    const pool = getPgPool(postgresUrl);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS public.${tableName} (
+        key TEXT NOT NULL,
+        field TEXT NOT NULL DEFAULT '',
+        value TEXT NOT NULL,
+        expires_at BIGINT NULL,
+        updated_at BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (key, field)
+      );
+      CREATE INDEX IF NOT EXISTS idx_${tableName}_key ON public.${tableName} (key);
+      ALTER TABLE public.${tableName} ENABLE ROW LEVEL SECURITY;
+    `);
+    globalThis.__SMADIP_CBT_SUPABASE_SCHEMA_READY__.add(cacheKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatPostgrestInList(items: string[]): string {
+  const escaped = items
+    .map((s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`)
+    .join(',');
+  return `in.(${encodeURIComponent(escaped)})`;
+}
+
+function isSupabaseReadOnlyCmd(cmdParts: unknown[]): boolean {
+  const cmd = String(cmdParts?.[0] || '')
+    .trim()
+    .toUpperCase();
+  return (
+    cmd === 'GET' ||
+    cmd === 'HGET' ||
+    cmd === 'HMGET' ||
+    cmd === 'HGETALL' ||
+    cmd === 'HKEYS' ||
+    cmd === 'HLEN' ||
+    cmd === 'HEXISTS'
+  );
+}
+
+async function supabaseRestFetch(
+  kv: Extract<KvConfig, { kind: 'supabase-rest' }>,
+  pathWithQuery: string,
+  init: RequestInit,
+  timeoutMs: number,
+  allowSchemaBootstrap = true
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    apikey: kv.serviceKey,
+    Authorization: `Bearer ${kv.serviceKey}`,
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  let response = await fetchWithTimeout(
+    `${kv.url}/rest/v1/${pathWithQuery}`,
+    { ...init, headers },
+    timeoutMs
+  );
+  if (!response.ok && allowSchemaBootstrap && kv.postgresUrl) {
+    const peekText = await response.clone().text().catch(() => '');
+    if (
+      /pgrst205|42p01|could not find the table|does not exist/i.test(peekText)
+    ) {
+      const bootstrapped = await ensureSupabaseSchemaViaPg(
+        kv.postgresUrl,
+        kv.tableName
+      );
+      if (bootstrapped) {
+        response = await fetchWithTimeout(
+          `${kv.url}/rest/v1/${pathWithQuery}`,
+          { ...init, headers },
+          timeoutMs
+        );
+      }
+    }
+  }
+  return response;
+}
+
+async function extractSupabaseRestError(
+  response: Response
+): Promise<KvFailureInfo> {
+  const rawErrText = await response.text().catch(() => '');
+  let extracted = rawErrText;
+  try {
+    const parsed = JSON.parse(rawErrText) as {
+      message?: string;
+      error?: string;
+      hint?: string;
+      code?: string;
+    };
+    extracted = [parsed?.code, parsed?.message || parsed?.error, parsed?.hint]
+      .filter(Boolean)
+      .join(' ');
+  } catch {
+    // ignore JSON parse failure
+  }
+  return classifyKvError(extracted, response.status);
+}
+
+async function runSingleSupabaseRestCmd(
+  kv: Extract<KvConfig, { kind: 'supabase-rest' }>,
+  cmdParts: unknown[],
+  timeoutMs: number
+): Promise<unknown> {
+  const [rawCmd, ...args] = cmdParts;
+  const cmd = String(rawCmd || '').trim().toUpperCase();
+  const table = kv.tableName;
+  const now = Date.now();
+
+  if (cmd === 'GET') {
+    const key = String(args[0] ?? '');
+    const resp = await supabaseRestFetch(
+      kv,
+      `${table}?select=value,expires_at&key=eq.${encodeURIComponent(key)}&field=eq.&limit=1`,
+      { method: 'GET' },
+      timeoutMs
+    );
+    if (!resp.ok) throw await extractSupabaseRestError(resp);
+    const rows = (await resp.json()) as Array<{
+      value?: string;
+      expires_at?: number | string | null;
+    }>;
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    if (!row) return null;
+    if (row.expires_at != null && Number(row.expires_at) <= now) {
+      return null;
+    }
+    return row.value ?? null;
+  }
+
+  if (cmd === 'SET') {
+    const key = String(args[0] ?? '');
+    const val = String(args[1] ?? '');
+    let nx = false;
+    let exSec = 0;
+    let pxMs = 0;
+    for (let i = 2; i < args.length; i++) {
+      const flag = String(args[i] ?? '').trim().toUpperCase();
+      if (flag === 'NX') nx = true;
+      else if (flag === 'EX' && i + 1 < args.length) {
+        exSec = Number(args[++i]) || 0;
+      } else if (flag === 'PX' && i + 1 < args.length) {
+        pxMs = Number(args[++i]) || 0;
+      }
+    }
+    const expiresAt =
+      pxMs > 0 ? now + pxMs : exSec > 0 ? now + exSec * 1000 : null;
+
+    if (nx) {
+      await supabaseRestFetch(
+        kv,
+        `${table}?key=eq.${encodeURIComponent(key)}&field=eq.&expires_at=not.is.null&expires_at=lte.${now}`,
+        { method: 'DELETE' },
+        timeoutMs
+      ).catch(() => null);
+
+      const resp = await supabaseRestFetch(
+        kv,
+        table,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Prefer: 'resolution=ignore-duplicates,return=representation',
+          },
+          body: JSON.stringify([
+            {
+              key,
+              field: '',
+              value: val,
+              expires_at: expiresAt,
+              updated_at: now,
+            },
+          ]),
+        },
+        timeoutMs
+      );
+      if (!resp.ok) throw await extractSupabaseRestError(resp);
+      const inserted = (await resp.json().catch(() => [])) as unknown[];
+      return Array.isArray(inserted) && inserted.length > 0 ? 'OK' : null;
+    }
+
+    const resp = await supabaseRestFetch(
+      kv,
+      `${table}?on_conflict=key,field`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify([
+          {
+            key,
+            field: '',
+            value: val,
+            expires_at: expiresAt,
+            updated_at: now,
+          },
+        ]),
+      },
+      timeoutMs
+    );
+    if (!resp.ok) throw await extractSupabaseRestError(resp);
+    return 'OK';
+  }
+
+  if (cmd === 'DEL') {
+    const keys = args.map((a) => String(a ?? '')).filter(Boolean);
+    if (keys.length === 0) return 0;
+    const resp = await supabaseRestFetch(
+      kv,
+      `${table}?key=${formatPostgrestInList(keys)}`,
+      { method: 'DELETE' },
+      timeoutMs
+    );
+    if (!resp.ok) throw await extractSupabaseRestError(resp);
+    return keys.length;
+  }
+
+  if (cmd === 'HGET') {
+    const hashKey = String(args[0] ?? '');
+    const field = String(args[1] ?? '');
+    const resp = await supabaseRestFetch(
+      kv,
+      `${table}?select=value&key=eq.${encodeURIComponent(hashKey)}&field=eq.${encodeURIComponent(field)}&limit=1`,
+      { method: 'GET' },
+      timeoutMs
+    );
+    if (!resp.ok) throw await extractSupabaseRestError(resp);
+    const rows = (await resp.json()) as Array<{ value?: string }>;
+    return Array.isArray(rows) && rows[0] ? rows[0].value ?? null : null;
+  }
+
+  if (cmd === 'HSET') {
+    const hashKey = String(args[0] ?? '');
+    const dedup = new Map<string, string>();
+    for (let i = 1; i + 1 < args.length; i += 2) {
+      const f = String(args[i] ?? '');
+      const v = String(args[i + 1] ?? '');
+      if (f) dedup.set(f, v);
+    }
+    if (dedup.size === 0) return 0;
+    const rows = Array.from(dedup.entries()).map(([field, value]) => ({
+      key: hashKey,
+      field,
+      value,
+      expires_at: null,
+      updated_at: now,
+    }));
+    const resp = await supabaseRestFetch(
+      kv,
+      `${table}?on_conflict=key,field`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify(rows),
+      },
+      timeoutMs
+    );
+    if (!resp.ok) throw await extractSupabaseRestError(resp);
+    return rows.length;
+  }
+
+  if (cmd === 'HMGET') {
+    const hashKey = String(args[0] ?? '');
+    const fields = args.slice(1).map((a) => String(a ?? ''));
+    const uniqueFields = Array.from(new Set(fields.filter(Boolean)));
+    if (uniqueFields.length === 0) return fields.map(() => null);
+    const valueMap = new Map<string, string>();
+    const chunkSize = 80;
+    for (let i = 0; i < uniqueFields.length; i += chunkSize) {
+      const batch = uniqueFields.slice(i, i + chunkSize);
+      const resp = await supabaseRestFetch(
+        kv,
+        `${table}?select=field,value&key=eq.${encodeURIComponent(hashKey)}&field=${formatPostgrestInList(batch)}`,
+        { method: 'GET' },
+        timeoutMs
+      );
+      if (!resp.ok) throw await extractSupabaseRestError(resp);
+      const rows = (await resp.json()) as Array<{
+        field?: string;
+        value?: string;
+      }>;
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          if (r?.field && typeof r.value === 'string') {
+            valueMap.set(r.field, r.value);
+          }
+        }
+      }
+    }
+    return fields.map((f) => valueMap.get(f) ?? null);
+  }
+
+  if (cmd === 'HDEL') {
+    const hashKey = String(args[0] ?? '');
+    const fields = Array.from(
+      new Set(args.slice(1).map((a) => String(a ?? '')).filter(Boolean))
+    );
+    if (fields.length === 0) return 0;
+    const chunkSize = 80;
+    for (let i = 0; i < fields.length; i += chunkSize) {
+      const batch = fields.slice(i, i + chunkSize);
+      const resp = await supabaseRestFetch(
+        kv,
+        `${table}?key=eq.${encodeURIComponent(hashKey)}&field=${formatPostgrestInList(batch)}`,
+        { method: 'DELETE' },
+        timeoutMs
+      );
+      if (!resp.ok) throw await extractSupabaseRestError(resp);
+    }
+    return fields.length;
+  }
+
+  if (cmd === 'HGETALL') {
+    const hashKey = String(args[0] ?? '');
+    const out: Record<string, string> = {};
+    const pageSize = 1000;
+    let offset = 0;
+    while (true) {
+      const resp = await supabaseRestFetch(
+        kv,
+        `${table}?select=field,value&key=eq.${encodeURIComponent(hashKey)}&field=neq.&order=field.asc`,
+        {
+          method: 'GET',
+          headers: {
+            Range: `${offset}-${offset + pageSize - 1}`,
+          },
+        },
+        timeoutMs
+      );
+      if (!resp.ok && resp.status !== 416) {
+        throw await extractSupabaseRestError(resp);
+      }
+      if (resp.status === 416) break;
+      const rows = (await resp.json()) as Array<{
+        field?: string;
+        value?: string;
+      }>;
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      for (const r of rows) {
+        if (r?.field && typeof r.value === 'string') {
+          out[r.field] = r.value;
+        }
+      }
+      if (rows.length < pageSize) break;
+      offset += pageSize;
+    }
+    return out;
+  }
+
+  if (cmd === 'HKEYS') {
+    const hashKey = String(args[0] ?? '');
+    const keys: string[] = [];
+    const pageSize = 1000;
+    let offset = 0;
+    while (true) {
+      const resp = await supabaseRestFetch(
+        kv,
+        `${table}?select=field&key=eq.${encodeURIComponent(hashKey)}&field=neq.&order=field.asc`,
+        {
+          method: 'GET',
+          headers: {
+            Range: `${offset}-${offset + pageSize - 1}`,
+          },
+        },
+        timeoutMs
+      );
+      if (!resp.ok && resp.status !== 416) {
+        throw await extractSupabaseRestError(resp);
+      }
+      if (resp.status === 416) break;
+      const rows = (await resp.json()) as Array<{ field?: string }>;
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      for (const r of rows) {
+        if (r?.field) keys.push(r.field);
+      }
+      if (rows.length < pageSize) break;
+      offset += pageSize;
+    }
+    return keys;
+  }
+
+  if (cmd === 'HLEN') {
+    const hashKey = String(args[0] ?? '');
+    const resp = await supabaseRestFetch(
+      kv,
+      `${table}?select=field&key=eq.${encodeURIComponent(hashKey)}&field=neq.`,
+      {
+        method: 'GET',
+        headers: {
+          Prefer: 'count=exact',
+          Range: '0-0',
+        },
+      },
+      timeoutMs
+    );
+    if (!resp.ok && resp.status !== 416) {
+      throw await extractSupabaseRestError(resp);
+    }
+    const contentRange = resp.headers.get('content-range') || '';
+    const slashIdx = contentRange.lastIndexOf('/');
+    if (slashIdx !== -1) {
+      const total = Number(contentRange.slice(slashIdx + 1));
+      if (Number.isFinite(total)) return total;
+    }
+    const rows = (await resp.json().catch(() => [])) as unknown[];
+    return Array.isArray(rows) ? rows.length : 0;
+  }
+
+  if (cmd === 'HEXISTS') {
+    const hashKey = String(args[0] ?? '');
+    const field = String(args[1] ?? '');
+    const resp = await supabaseRestFetch(
+      kv,
+      `${table}?select=field&key=eq.${encodeURIComponent(hashKey)}&field=eq.${encodeURIComponent(field)}&limit=1`,
+      { method: 'GET' },
+      timeoutMs
+    );
+    if (!resp.ok) throw await extractSupabaseRestError(resp);
+    const rows = (await resp.json()) as unknown[];
+    return Array.isArray(rows) && rows.length > 0 ? 1 : 0;
+  }
+
+  if (cmd === 'EVAL') {
+    // Only used by releaseKvLock: compare-and-delete lockKey when value matches lockToken
+    const lockKey = String(args[2] ?? '');
+    const lockToken = String(args[3] ?? '');
+    if (!lockKey || !lockToken) return 0;
+    const resp = await supabaseRestFetch(
+      kv,
+      `${table}?key=eq.${encodeURIComponent(lockKey)}&field=eq.&value=eq.${encodeURIComponent(lockToken)}`,
+      { method: 'DELETE' },
+      timeoutMs
+    );
+    if (!resp.ok) throw await extractSupabaseRestError(resp);
+    return 1;
+  }
+
+  return null;
+}
+
+async function supabaseRestPipeline(
+  kv: Extract<KvConfig, { kind: 'supabase-rest' }>,
+  commands: unknown[][],
+  timeoutMs = 8000
+): Promise<{ ok: boolean; results: unknown[]; errorInfo?: KvFailureInfo }> {
+  try {
+    const validCmds = commands.filter(
+      (c) => Array.isArray(c) && c.length > 0
+    );
+    if (validCmds.length === 0) {
+      return { ok: true, results: [] };
+    }
+    const allReads = validCmds.every(isSupabaseReadOnlyCmd);
+    if (allReads && validCmds.length > 1) {
+      const results = await Promise.all(
+        validCmds.map((cmdParts) =>
+          runSingleSupabaseRestCmd(kv, cmdParts, timeoutMs)
+        )
+      );
+      return { ok: true, results };
+    }
+    const results: unknown[] = [];
+    for (const cmdParts of validCmds) {
+      results.push(await runSingleSupabaseRestCmd(kv, cmdParts, timeoutMs));
+    }
+    return { ok: true, results };
+  } catch (err) {
+    const info: KvFailureInfo =
+      err && typeof err === 'object' && 'kind' in err && 'message' in err
+        ? (err as KvFailureInfo)
+        : classifyKvError(err instanceof Error ? err.message : String(err));
+    recordKvFailure(info);
+    return { ok: false, results: [], errorInfo: info };
+  }
+}
+
+async function postgresPipeline(
+  kv: Extract<KvConfig, { kind: 'postgres' }>,
+  commands: unknown[][],
+  timeoutMs = 8000
+): Promise<{ ok: boolean; results: unknown[]; errorInfo?: KvFailureInfo }> {
+  try {
+    await ensureSupabaseSchemaViaPg(kv.url, kv.tableName);
+    const pool = getPgPool(kv.url);
+    const table = `public.${kv.tableName}`;
+    const results: unknown[] = [];
+
+    for (const cmdParts of commands) {
+      if (!Array.isArray(cmdParts) || cmdParts.length === 0) continue;
+      const [rawCmd, ...args] = cmdParts;
+      const cmd = String(rawCmd || '').trim().toUpperCase();
+      const now = Date.now();
+
+      if (cmd === 'GET') {
+        const key = String(args[0] ?? '');
+        const r = await pool.query(
+          `SELECT value, expires_at FROM ${table} WHERE key = $1 AND field = '' LIMIT 1`,
+          [key]
+        );
+        const row = r.rows[0];
+        if (!row || (row.expires_at != null && Number(row.expires_at) <= now)) {
+          results.push(null);
+        } else {
+          results.push(row.value);
+        }
+      } else if (cmd === 'SET') {
+        const key = String(args[0] ?? '');
+        const val = String(args[1] ?? '');
+        let nx = false;
+        let exSec = 0;
+        let pxMs = 0;
+        for (let i = 2; i < args.length; i++) {
+          const flag = String(args[i] ?? '').trim().toUpperCase();
+          if (flag === 'NX') nx = true;
+          else if (flag === 'EX' && i + 1 < args.length) {
+            exSec = Number(args[++i]) || 0;
+          } else if (flag === 'PX' && i + 1 < args.length) {
+            pxMs = Number(args[++i]) || 0;
+          }
+        }
+        const expiresAt =
+          pxMs > 0 ? now + pxMs : exSec > 0 ? now + exSec * 1000 : null;
+        if (nx) {
+          await pool.query(
+            `DELETE FROM ${table} WHERE key = $1 AND field = '' AND expires_at IS NOT NULL AND expires_at <= $2`,
+            [key, now]
+          );
+          const ins = await pool.query(
+            `INSERT INTO ${table} (key, field, value, expires_at, updated_at) VALUES ($1, '', $2, $3, $4) ON CONFLICT (key, field) DO NOTHING RETURNING key`,
+            [key, val, expiresAt, now]
+          );
+          results.push(ins.rows.length > 0 ? 'OK' : null);
+        } else {
+          await pool.query(
+            `INSERT INTO ${table} (key, field, value, expires_at, updated_at) VALUES ($1, '', $2, $3, $4) ON CONFLICT (key, field) DO UPDATE SET value = EXCLUDED.value, expires_at = EXCLUDED.expires_at, updated_at = EXCLUDED.updated_at`,
+            [key, val, expiresAt, now]
+          );
+          results.push('OK');
+        }
+      } else if (cmd === 'DEL') {
+        const keys = args.map((a) => String(a ?? '')).filter(Boolean);
+        if (keys.length === 0) {
+          results.push(0);
+        } else {
+          const del = await pool.query(
+            `DELETE FROM ${table} WHERE key = ANY($1::text[])`,
+            [keys]
+          );
+          results.push(del.rowCount ?? 0);
+        }
+      } else if (cmd === 'HGET') {
+        const hashKey = String(args[0] ?? '');
+        const field = String(args[1] ?? '');
+        const r = await pool.query(
+          `SELECT value FROM ${table} WHERE key = $1 AND field = $2 LIMIT 1`,
+          [hashKey, field]
+        );
+        results.push(r.rows[0]?.value ?? null);
+      } else if (cmd === 'HSET') {
+        const hashKey = String(args[0] ?? '');
+        const dedup = new Map<string, string>();
+        for (let i = 1; i + 1 < args.length; i += 2) {
+          const f = String(args[i] ?? '');
+          const v = String(args[i + 1] ?? '');
+          if (f) dedup.set(f, v);
+        }
+        const entries = Array.from(dedup.entries());
+        if (entries.length > 0) {
+          const fieldsArr = entries.map(([f]) => f);
+          const valsArr = entries.map(([, v]) => v);
+          await pool.query(
+            `INSERT INTO ${table} (key, field, value, expires_at, updated_at)
+             SELECT $1, f, v, NULL, $4
+             FROM UNNEST($2::text[], $3::text[]) AS t(f, v)
+             ON CONFLICT (key, field) DO UPDATE SET value = EXCLUDED.value, expires_at = NULL, updated_at = EXCLUDED.updated_at`,
+            [hashKey, fieldsArr, valsArr, now]
+          );
+        }
+        results.push(entries.length);
+      } else if (cmd === 'HMGET') {
+        const hashKey = String(args[0] ?? '');
+        const fields = args.slice(1).map((a) => String(a ?? ''));
+        const nonEmpty = Array.from(new Set(fields.filter(Boolean)));
+        const map = new Map<string, string>();
+        if (nonEmpty.length > 0) {
+          const r = await pool.query(
+            `SELECT field, value FROM ${table} WHERE key = $1 AND field = ANY($2::text[])`,
+            [hashKey, nonEmpty]
+          );
+          for (const row of r.rows) {
+            map.set(row.field, row.value);
+          }
+        }
+        results.push(fields.map((f) => map.get(f) ?? null));
+      } else if (cmd === 'HDEL') {
+        const hashKey = String(args[0] ?? '');
+        const fields = Array.from(
+          new Set(args.slice(1).map((a) => String(a ?? '')).filter(Boolean))
+        );
+        if (fields.length === 0) {
+          results.push(0);
+        } else {
+          const del = await pool.query(
+            `DELETE FROM ${table} WHERE key = $1 AND field = ANY($2::text[])`,
+            [hashKey, fields]
+          );
+          results.push(del.rowCount ?? 0);
+        }
+      } else if (cmd === 'HGETALL') {
+        const hashKey = String(args[0] ?? '');
+        const r = await pool.query(
+          `SELECT field, value FROM ${table} WHERE key = $1 AND field <> '' ORDER BY field ASC`,
+          [hashKey]
+        );
+        const out: Record<string, string> = {};
+        for (const row of r.rows) {
+          out[row.field] = row.value;
+        }
+        results.push(out);
+      } else if (cmd === 'HKEYS') {
+        const hashKey = String(args[0] ?? '');
+        const r = await pool.query(
+          `SELECT field FROM ${table} WHERE key = $1 AND field <> '' ORDER BY field ASC`,
+          [hashKey]
+        );
+        results.push(r.rows.map((row: { field: string }) => row.field));
+      } else if (cmd === 'HLEN') {
+        const hashKey = String(args[0] ?? '');
+        const r = await pool.query(
+          `SELECT COUNT(*)::int AS cnt FROM ${table} WHERE key = $1 AND field <> ''`,
+          [hashKey]
+        );
+        results.push(Number(r.rows[0]?.cnt) || 0);
+      } else if (cmd === 'HEXISTS') {
+        const hashKey = String(args[0] ?? '');
+        const field = String(args[1] ?? '');
+        const r = await pool.query(
+          `SELECT 1 FROM ${table} WHERE key = $1 AND field = $2 LIMIT 1`,
+          [hashKey, field]
+        );
+        results.push(r.rows.length > 0 ? 1 : 0);
+      } else if (cmd === 'EVAL') {
+        const lockKey = String(args[2] ?? '');
+        const lockToken = String(args[3] ?? '');
+        if (!lockKey || !lockToken) {
+          results.push(0);
+        } else {
+          const del = await pool.query(
+            `DELETE FROM ${table} WHERE key = $1 AND field = '' AND value = $2`,
+            [lockKey, lockToken]
+          );
+          results.push((del.rowCount ?? 0) > 0 ? 1 : 0);
+        }
+      } else {
+        results.push(null);
+      }
+    }
+    void timeoutMs;
+    return { ok: true, results };
+  } catch (err) {
+    const pgCode =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    const msg = [pgCode, err instanceof Error ? err.message : String(err)]
+      .filter(Boolean)
+      .join(' ');
+    const info = classifyKvError(msg);
+    recordKvFailure(info);
+    return { ok: false, results: [], errorInfo: info };
+  }
+}
+
 async function kvPipeline(
   kv: KvConfig,
   commands: unknown[][],
   timeoutMs = 6000
 ): Promise<{ ok: boolean; results: unknown[]; errorInfo?: KvFailureInfo }> {
+  if (kv.kind === 'supabase-rest') {
+    return supabaseRestPipeline(kv, commands, Math.max(timeoutMs, 8000));
+  }
+  if (kv.kind === 'postgres') {
+    return postgresPipeline(kv, commands, Math.max(timeoutMs, 8000));
+  }
   if (kv.kind === 'redis') {
     const runRedisPipeline = async (): Promise<{
       ok: boolean;
@@ -5074,6 +5927,8 @@ export default async function handler(req: any, res: any) {
   }
 
   const kv = getKvConfig();
+  const storageBackend = getStorageBackendName(kv);
+  kvDiag.backend = storageBackend;
   const engine = kv ? 'vercel-kv' : 'vercel-serverless';
   const sessionSecret = await resolveSessionSigningSecret(kv);
   const session = await verifyRequestSession(req, kv, sessionSecret);
@@ -5218,6 +6073,7 @@ export default async function handler(req: any, res: any) {
         return res.status(200).json({
           ok: true,
           engine,
+          storageBackend,
           serverTime: Date.now(),
           updatedAt: metaUpdatedAt,
           unchanged: true,
@@ -5273,6 +6129,7 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({
         ok: true,
         engine,
+        storageBackend,
         serverTime: Date.now(),
         updatedAt: data.updatedAt,
         unchanged: true,
@@ -5398,6 +6255,7 @@ export default async function handler(req: any, res: any) {
     return res.status(200).json({
       ok: true,
       engine,
+      storageBackend,
       serverTime: Date.now(),
       updatedAt:
         typeof data?.updatedAt === 'number' ? data.updatedAt : undefined,
@@ -9051,6 +9909,7 @@ export default async function handler(req: any, res: any) {
       return res.status(200).json({
         ok: true,
         engine,
+        storageBackend,
         serverTime: Date.now(),
         updatedAt: result.updatedAt,
         packagesOmitted: true,

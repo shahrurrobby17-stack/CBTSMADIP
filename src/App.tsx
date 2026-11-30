@@ -1534,6 +1534,9 @@ export default function App() {
   const [storageEngine, setStorageEngine] = useState<
     'vercel-kv' | 'vercel-serverless' | 'local'
   >('vercel-serverless');
+  const [storageBackend, setStorageBackend] = useState<
+    'supabase' | 'redis' | 'local'
+  >('local');
   const [ephemeralStorageWarning, setEphemeralStorageWarning] =
     useState<boolean>(false);
   const [kvQuotaWarning, setKvQuotaWarning] = useState<string>('');
@@ -1635,8 +1638,14 @@ export default function App() {
   }, [resultsHistory]);
 
   const markSyncedSuccess = useCallback(
-    (engine: 'vercel-kv' | 'vercel-serverless' | 'local') => {
+    (
+      engine: 'vercel-kv' | 'vercel-serverless' | 'local',
+      backend?: 'supabase' | 'redis' | 'local'
+    ) => {
       setStorageEngine(engine);
+      if (backend) {
+        setStorageBackend(backend);
+      }
       setKvQuotaWarning('');
       if (engine === 'vercel-kv') {
         setEphemeralStorageWarning(false);
@@ -3184,6 +3193,9 @@ export default function App() {
               }),
         });
         if (!res.ok) {
+          if (res.storageBackend) {
+            setStorageBackend(res.storageBackend);
+          }
           if (res.quotaExceeded || res.kvError) {
             const quotaMsg =
               res.error ||
@@ -3209,6 +3221,9 @@ export default function App() {
           return participantsRef.current;
         }
         setStorageEngine(res.engine);
+        if (res.storageBackend) {
+          setStorageBackend(res.storageBackend);
+        }
         setEphemeralStorageWarning(
           Boolean(res.ephemeralStorageWarning && res.engine !== 'vercel-kv')
         );
@@ -4435,7 +4450,7 @@ export default function App() {
           isApplyingRemoteUpdate.current = false;
         }, 150);
 
-        markSyncedSuccess(finalEngine);
+        markSyncedSuccess(finalEngine, res.storageBackend);
 
         const totalQuestions = getTotalUploadedQuestionsCount(nextPkgs);
         return {
@@ -4458,6 +4473,290 @@ export default function App() {
       filterOutSimulasiTka,
       markSyncedSuccess,
       syncFromVercelCloud,
+    ]
+  );
+
+  const handleExportFullBackup = useCallback(() => {
+    const backupPayload = {
+      app: 'CBT_SMADIP',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      adminSettings: adminSettingsRef.current,
+      packages: packagesRef.current,
+      schedules: schedulesRef.current,
+      participants: sanitizeParticipantRows(participantsRef.current),
+      proctors: proctorsRef.current,
+      resultsHistory: resultsHistoryRef.current,
+      activeToken: activeTokenRef.current,
+      tokenUpdatedAt: tokenUpdatedAtRef.current || Date.now(),
+      deletedScheduleIds: Array.from(
+        readLocalDeletedSet(STORAGE_KEYS.DELETED_SCHEDULES)
+      ),
+      deletedPackageIds: Array.from(
+        readLocalDeletedSet(STORAGE_KEYS.DELETED_PACKAGES)
+      ),
+      deletedParticipantIds: Array.from(
+        readLocalDeletedSet(STORAGE_KEYS.DELETED_PARTICIPANTS)
+      ),
+    };
+    const jsonStr = JSON.stringify(backupPayload, null, 2);
+    const blob = new Blob([jsonStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    const dateTag = new Date().toISOString().slice(0, 10);
+    anchor.href = url;
+    anchor.download = `cbt_smadip_backup_lengkap_${dateTag}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, []);
+
+  const handleImportFullBackup = useCallback(
+    async (
+      raw: Record<string, any>
+    ): Promise<{ ok: boolean; message: string }> => {
+      if (!raw || typeof raw !== 'object') {
+        return { ok: false, message: 'Format file backup JSON tidak valid.' };
+      }
+      const hasValidDataset =
+        Array.isArray(raw.packages) ||
+        Array.isArray(raw.participants) ||
+        Array.isArray(raw.schedules) ||
+        Array.isArray(raw.proctors) ||
+        Array.isArray(raw.resultsHistory) ||
+        (raw.adminSettings && typeof raw.adminSettings === 'object');
+      if (!hasValidDataset) {
+        return {
+          ok: false,
+          message:
+            'File JSON tidak berisi data CBT (paket soal, peserta, jadwal, atau pengaturan).',
+        };
+      }
+
+      isApplyingRemoteUpdate.current = true;
+      try {
+        if (Array.isArray(raw.deletedScheduleIds)) {
+          addLocalDeletedIds(
+            STORAGE_KEYS.DELETED_SCHEDULES,
+            raw.deletedScheduleIds
+          );
+        }
+        if (Array.isArray(raw.deletedPackageIds)) {
+          addLocalDeletedIds(
+            STORAGE_KEYS.DELETED_PACKAGES,
+            raw.deletedPackageIds.map((id: unknown) =>
+              String(id || '').trim().toUpperCase()
+            )
+          );
+        }
+        if (Array.isArray(raw.deletedParticipantIds)) {
+          addLocalDeletedIds(
+            STORAGE_KEYS.DELETED_PARTICIPANTS,
+            raw.deletedParticipantIds
+          );
+        }
+
+        let nextCfg = adminSettingsRef.current;
+        if (raw.adminSettings && typeof raw.adminSettings === 'object') {
+          nextCfg = {
+            ...adminSettingsRef.current,
+            ...raw.adminSettings,
+            updatedAt: Date.now(),
+          };
+          adminSettingsRef.current = nextCfg;
+          setAdminSettings(nextCfg);
+          try {
+            localStorage.setItem('cbt_admin_settings', JSON.stringify(nextCfg));
+          } catch {
+            // ignore
+          }
+        }
+
+        let nextPkgs = packagesRef.current;
+        if (Array.isArray(raw.packages) && raw.packages.length > 0) {
+          const cleaned = filterOutSimulasiTka(raw.packages);
+          nextPkgs = mergePackagesPreservingQuestions(
+            cleaned,
+            packagesRef.current,
+            raw.deletedPackageIds
+          );
+          packagesRef.current = nextPkgs;
+          setPackages(nextPkgs);
+          safeSetCriticalLocalStorage(
+            STORAGE_KEYS.PACKAGES,
+            JSON.stringify(nextPkgs)
+          );
+        }
+
+        let nextScheds = schedulesRef.current;
+        if (Array.isArray(raw.schedules)) {
+          nextScheds = sanitizeClientSchedules(
+            raw.schedules.filter((s: unknown) =>
+              Boolean(s && typeof s === 'object')
+            ),
+            nextPkgs,
+            nextCfg,
+            raw.deletedScheduleIds,
+            raw.deletedPackageIds
+          );
+          schedulesRef.current = nextScheds;
+          setSchedules(nextScheds);
+          safeSetCriticalLocalStorage(
+            STORAGE_KEYS.SCHEDULES,
+            JSON.stringify(nextScheds)
+          );
+        }
+
+        let nextParts = participantsRef.current;
+        if (Array.isArray(raw.participants) && raw.participants.length > 0) {
+          nextParts = sanitizeParticipantRows(raw.participants);
+          participantsRef.current = nextParts;
+          setParticipants(nextParts);
+          safeSetCriticalLocalStorage(
+            STORAGE_KEYS.PARTICIPANTS,
+            JSON.stringify(nextParts)
+          );
+        }
+
+        let nextProctors = proctorsRef.current;
+        if (Array.isArray(raw.proctors) && raw.proctors.length > 0) {
+          const validPr = raw.proctors.filter(
+            (pr: unknown): pr is AdminProctorItem =>
+              Boolean(pr && typeof pr === 'object')
+          );
+          if (validPr.length > 0) {
+            nextProctors = validPr;
+            proctorsRef.current = validPr;
+            setProctors(validPr);
+            safeSetCriticalLocalStorage(
+              STORAGE_KEYS.PROCTORS,
+              JSON.stringify(validPr)
+            );
+          }
+        }
+
+        let nextHistory = resultsHistoryRef.current;
+        if (Array.isArray(raw.resultsHistory)) {
+          nextHistory = raw.resultsHistory.filter(
+            (r: unknown): r is ExamResultSummary =>
+              Boolean(r && typeof r === 'object' && (r as any).id)
+          );
+          resultsHistoryRef.current = nextHistory;
+          setResultsHistory(nextHistory);
+          safeSetCriticalLocalStorage(
+            STORAGE_KEYS.HISTORY,
+            JSON.stringify(nextHistory)
+          );
+        }
+
+        if (typeof raw.activeToken === 'string' && raw.activeToken.trim()) {
+          const cleanTok = raw.activeToken
+            .replace(/[\s\u200B-\u200D\uFEFF]+/g, '')
+            .toUpperCase();
+          if (cleanTok) {
+            activeTokenRef.current = cleanTok;
+            tokenUpdatedAtRef.current = Date.now();
+            setActiveToken(cleanTok);
+          }
+        }
+
+        broadcastLocalRealtimeUpdate({
+          schedules: nextScheds,
+          packages: nextPkgs,
+          adminSettings: nextCfg,
+          activeToken: activeTokenRef.current,
+          deletedScheduleIds: Array.from(
+            readLocalDeletedSet(STORAGE_KEYS.DELETED_SCHEDULES)
+          ),
+          deletedPackageIds: Array.from(
+            readLocalDeletedSet(STORAGE_KEYS.DELETED_PACKAGES)
+          ),
+        });
+
+        const baseRes = await saveVercelStorage({
+          schedules: nextScheds,
+          forceReplaceSchedules: true,
+          participants: nextParts,
+          forceReplaceParticipants: true,
+          proctors: nextProctors,
+          resultsHistory: nextHistory,
+          adminSettings: nextCfg,
+          deletedScheduleIds: Array.from(
+            readLocalDeletedSet(STORAGE_KEYS.DELETED_SCHEDULES)
+          ),
+          deletedPackageIds: Array.from(
+            readLocalDeletedSet(STORAGE_KEYS.DELETED_PACKAGES)
+          ),
+          deletedParticipantIds: Array.from(
+            readLocalDeletedSet(STORAGE_KEYS.DELETED_PARTICIPANTS)
+          ),
+          ...(activeTokenRef.current
+            ? {
+                activeToken: activeTokenRef.current,
+                tokenUpdatedAt: tokenUpdatedAtRef.current || Date.now(),
+              }
+            : {}),
+        });
+
+        if (!baseRes.ok) {
+          return {
+            ok: false,
+            message:
+              baseRes.error ||
+              'Data backup dipulihkan ke browser, namun gagal disimpan ke database server.',
+          };
+        }
+
+        for (const pkgItem of nextPkgs) {
+          if (!pkgItem || !pkgItem.id) continue;
+          const pkgRes = await saveVercelStorage({ packagePatch: [pkgItem] });
+          if (!pkgRes.ok) {
+            return {
+              ok: false,
+              message:
+                pkgRes.error ||
+                `Gagal mengunggah paket soal ${pkgItem.id} ke database server.`,
+            };
+          }
+          if (typeof pkgRes.updatedAt === 'number') {
+            latestUpdatedAtRef.current = Math.max(
+              latestUpdatedAtRef.current,
+              pkgRes.updatedAt
+            );
+            updatePackagesMetaUpdatedAt(
+              typeof pkgRes.packagesUpdatedAt === 'number'
+                ? pkgRes.packagesUpdatedAt
+                : pkgRes.updatedAt
+            );
+          }
+        }
+
+        markSyncedSuccess(baseRes.engine, baseRes.storageBackend);
+        const totalQuestions = getTotalUploadedQuestionsCount(nextPkgs);
+        return {
+          ok: true,
+          message: `Backup berhasil dipulihkan & disimpan ke server: ${nextPkgs.length} paket soal (${totalQuestions} butir soal), ${nextParts.length} peserta, ${nextScheds.length} jadwal, dan ${nextHistory.length} nilai.`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Gagal memulihkan file backup JSON.',
+        };
+      } finally {
+        setTimeout(() => {
+          isApplyingRemoteUpdate.current = false;
+        }, 150);
+      }
+    },
+    [
+      broadcastLocalRealtimeUpdate,
+      filterOutSimulasiTka,
+      markSyncedSuccess,
+      updatePackagesMetaUpdatedAt,
     ]
   );
 
@@ -7230,12 +7529,15 @@ export default function App() {
           resultsHistory={resultsHistory}
           onClearHistory={() => handleUpdateResultsHistory([])}
           storageEngine={storageEngine}
+          storageBackend={storageBackend}
           ephemeralStorageWarning={ephemeralStorageWarning}
           kvQuotaWarning={kvQuotaWarning}
           onDismissKvQuotaWarning={() => setKvQuotaWarning('')}
           lastSyncedLabel={lastSyncedLabel}
           onForceSyncStorage={pushToVercelCloud}
           onPullStorage={pullFromStorageUrl}
+          onExportFullBackup={handleExportFullBackup}
+          onImportFullBackup={handleImportFullBackup}
           onLogoutAdmin={handleExitAdminToLogin}
         />
       </ErrorBoundary>
@@ -7281,7 +7583,9 @@ export default function App() {
               <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <div className="flex-1">
                 <div className="font-bold text-rose-950">
-                  Peringatan Database Server (Upstash Redis)
+                  {storageBackend === 'supabase'
+                    ? 'Peringatan Database Server (Supabase)'
+                    : 'Peringatan Database Server (Upstash Redis)'}
                 </div>
                 <p className="mt-0.5">{kvQuotaWarning}</p>
               </div>

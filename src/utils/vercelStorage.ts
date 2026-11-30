@@ -45,6 +45,7 @@ export interface CBTCloudPayload {
 export interface VercelStorageResponse {
   ok: boolean;
   engine: 'vercel-kv' | 'vercel-serverless' | 'local';
+  storageBackend?: 'supabase' | 'redis' | 'local';
   serverTime?: number;
   ephemeralStorageWarning?: boolean;
   savedOnServer?: boolean;
@@ -762,6 +763,7 @@ export async function fetchVercelStorage(options?: {
       const errJson = (await res.json().catch(() => ({}))) as {
         reason?: string;
         error?: string;
+        storageBackend?: 'supabase' | 'redis' | 'local';
         quotaExceeded?: boolean;
         kvError?: boolean;
         kvErrorKind?: string;
@@ -776,6 +778,9 @@ export async function fetchVercelStorage(options?: {
         return {
           ok: false,
           engine: 'local',
+          ...(errJson.storageBackend
+            ? { storageBackend: errJson.storageBackend }
+            : {}),
           rateLimited: true,
           quotaExceeded: Boolean(errJson.quotaExceeded),
           kvError: Boolean(errJson.kvError),
@@ -790,6 +795,9 @@ export async function fetchVercelStorage(options?: {
       return {
         ok: false,
         engine: 'local',
+        ...(errJson.storageBackend
+          ? { storageBackend: errJson.storageBackend }
+          : {}),
         status: res.status,
         reason: errJson.reason,
         error: errJson.error,
