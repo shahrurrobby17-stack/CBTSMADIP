@@ -3,8 +3,7 @@ import fs from 'fs';
 import express from 'express';
 import http from 'http';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
-import storageHandler from './api/storage';
+import storageHandler from './api/storage.ts';
 
 function getAncestorPids(): Set<number> {
   const ancestors = new Set<number>();
@@ -50,16 +49,24 @@ function killOrphanedServerProcesses() {
 async function startServer() {
   const app = express();
   const server = http.createServer(app);
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '25mb' }));
 
   // Vercel-compatible Serverless Storage API route
   app.all('/api/storage', async (req, res) => {
-    await storageHandler(req, res);
+    try {
+      await storageHandler(req, res);
+    } catch (err) {
+      console.error('Storage handler error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({ ok: false, error: 'Internal server error' });
+      }
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -72,7 +79,10 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.join(process.cwd(), 'dist');
+    const cwdDist = path.join(process.cwd(), 'dist');
+    const distPath = fs.existsSync(cwdDist)
+      ? cwdDist
+      : path.resolve(import.meta.dirname, 'dist');
     app.use(
       express.static(distPath, {
         setHeaders: (res, filePath) => {
