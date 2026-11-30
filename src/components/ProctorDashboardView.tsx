@@ -31,6 +31,7 @@ import {
   Check,
 } from 'lucide-react';
 import { TutWuriLogo } from './PusmendikHeader';
+import { getServerNow } from '../utils/vercelStorage';
 import {
   AdminScheduleItem,
   ExamPackage,
@@ -775,6 +776,7 @@ export function buildResetParticipantRowPatch(
         : computedRem;
   }
 
+  const wasMaxViolated = (r.violationCount || 0) >= 6;
   return {
     ...r,
     loginState: shouldSetBelumLogin ? 'Belum Login' : r.loginState,
@@ -793,7 +795,7 @@ export function buildResetParticipantRowPatch(
           resetSubjectTitle: nextResetSubjectTitle,
         }
       : {}),
-    ...(!wasFinished
+    ...(!wasFinished && !wasMaxViolated
       ? {
           draftRemainingSeconds: preservedRemSeconds,
         }
@@ -1517,7 +1519,7 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
 
   const handleResetParticipantLogin = (id: string, name: string, username?: string) => {
     const cleanUser = (username || '').trim().toUpperCase();
-    const nowTs = Date.now();
+    const nowTs = Math.max(getServerNow(), Date.now());
     setParticipants((prev) =>
       prev.map((r) => {
         if (
@@ -1542,7 +1544,7 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
   };
 
   const handleResetAllLockedParticipants = () => {
-    const nowTs = Date.now();
+    const nowTs = Math.max(getServerNow(), Date.now());
     setParticipants((prev) =>
       prev.map((r) => {
         const needsReset =
@@ -1581,7 +1583,7 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
       showNotice('Tidak ada catatan pelanggaran peserta yang perlu di-reset saat ini.');
       return;
     }
-    const nowTs = Date.now();
+    const nowTs = Math.max(getServerNow(), Date.now());
     let resetCount = 0;
     setParticipants((prev) =>
       prev.map((r) => {

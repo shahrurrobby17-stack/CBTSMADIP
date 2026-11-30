@@ -1038,19 +1038,34 @@ async function readMetaUpdatedAtFromKV(kv: {
   }
 }
 
-async function readFromVercelKV(kv: {
-  url: string;
-  token: string;
-}): Promise<Record<string, unknown> | null> {
-  const pipe = await kvPipeline(kv, [
+async function readFromVercelKV(
+  kv: { url: string; token: string },
+  options?: {
+    skipPackagesHash?: boolean;
+    studentSub?: string;
+  }
+): Promise<Record<string, unknown> | null> {
+  const skipPackagesHash = Boolean(options?.skipPackagesHash);
+  const studentSubUpper = options?.studentSub
+    ? String(options.studentSub).trim().toUpperCase()
+    : '';
+  const needTargetedStudentPackages = !skipPackagesHash && Boolean(studentSubUpper);
+
+  const pipeCmds: unknown[][] = [
     ['GET', STORAGE_KEY],
     ['HGETALL', STUDENTS_HASH_KEY],
     ['HGETALL', RESULTS_HASH_KEY],
     ['GET', META_KEY],
     ['GET', SCHEDULES_KEY],
     ['GET', TOKEN_KEY],
-    ['HGETALL', PACKAGES_HASH_KEY],
-  ]);
+    skipPackagesHash || needTargetedStudentPackages
+      ? ['HGET', PACKAGES_HASH_KEY, '__meta__']
+      : ['HGETALL', PACKAGES_HASH_KEY],
+  ];
+  if (needTargetedStudentPackages) {
+    pipeCmds.push(['HKEYS', PACKAGES_HASH_KEY]);
+  }
+  const pipe = await kvPipeline(kv, pipeCmds);
 
   let baseDoc: Record<string, unknown> | null = null;
   let studentHashMap: Record<string, Record<string, any>> = {};
@@ -1059,6 +1074,7 @@ async function readFromVercelKV(kv: {
   let metaDoc: Record<string, unknown> | null = null;
   let schedulesDoc: Record<string, unknown> | null = null;
   let tokenDoc: Record<string, unknown> | null = null;
+  let targetedPkgKeys: string[] = [];
 
   if (pipe.ok && pipe.results.length >= 1) {
     baseDoc = parseKvJsonValue(pipe.results[0]);
@@ -1067,7 +1083,19 @@ async function readFromVercelKV(kv: {
     metaDoc = parseKvJsonValue(pipe.results[3]);
     schedulesDoc = parseKvJsonValue(pipe.results[4]);
     tokenDoc = parseKvJsonValue(pipe.results[5]);
-    packagesHashMap = parseKvHashResult(pipe.results[6]);
+    if (skipPackagesHash || needTargetedStudentPackages) {
+      const metaPkg = parseKvJsonValue(pipe.results[6]);
+      if (metaPkg) {
+        packagesHashMap.__meta__ = metaPkg as Record<string, any>;
+      }
+      if (needTargetedStudentPackages && Array.isArray(pipe.results[7])) {
+        targetedPkgKeys = (pipe.results[7] as unknown[])
+          .map((k) => String(k ?? '').trim())
+          .filter((k) => Boolean(k) && k !== '__meta__');
+      }
+    } else {
+      packagesHashMap = parseKvHashResult(pipe.results[6]);
+    }
   } else {
     // Resilient fallback: read each KV key independently and chunk PACKAGES_HASH_KEY reads
     // so a transient pipeline failure or large combined payload never returns empty questions/data.
@@ -1081,7 +1109,9 @@ async function readFromVercelKV(kv: {
           ['GET', SCHEDULES_KEY],
           ['GET', TOKEN_KEY],
         ]),
-        kvPipeline(kv, [['HKEYS', PACKAGES_HASH_KEY]]),
+        skipPackagesHash
+          ? kvPipeline(kv, [['HGET', PACKAGES_HASH_KEY, '__meta__']])
+          : kvPipeline(kv, [['HKEYS', PACKAGES_HASH_KEY]]),
       ]);
 
     if (baseRes.ok) {
@@ -1118,7 +1148,29 @@ async function readFromVercelKV(kv: {
       schedulesDoc = parseKvJsonValue(metaSchedTokRes.results[1]);
       tokenDoc = parseKvJsonValue(metaSchedTokRes.results[2]);
     }
-    if (pkgKeysRes.ok && Array.isArray(pkgKeysRes.results[0])) {
+    if (skipPackagesHash) {
+      if (pkgKeysRes.ok) {
+        const metaPkg = parseKvJsonValue(pkgKeysRes.results[0]);
+        if (metaPkg) {
+          packagesHashMap.__meta__ = metaPkg as Record<string, any>;
+        }
+      }
+    } else if (needTargetedStudentPackages) {
+      if (pkgKeysRes.ok && Array.isArray(pkgKeysRes.results[0])) {
+        targetedPkgKeys = (pkgKeysRes.results[0] as unknown[])
+          .map((k) => String(k ?? '').trim())
+          .filter((k) => Boolean(k) && k !== '__meta__');
+      }
+      const metaPkgRes = await kvPipeline(kv, [
+        ['HGET', PACKAGES_HASH_KEY, '__meta__'],
+      ]);
+      if (metaPkgRes.ok) {
+        const metaPkg = parseKvJsonValue(metaPkgRes.results[0]);
+        if (metaPkg) {
+          packagesHashMap.__meta__ = metaPkg as Record<string, any>;
+        }
+      }
+    } else if (pkgKeysRes.ok && Array.isArray(pkgKeysRes.results[0])) {
       const pkgKeys = (pkgKeysRes.results[0] as unknown[])
         .map((k) => String(k ?? '').trim())
         .filter(Boolean);
@@ -1151,6 +1203,109 @@ async function readFromVercelKV(kv: {
             }
           }
         }
+      }
+    }
+  }
+
+  // If targeted student read is active, fetch ONLY packages matching the student's active schedules / draftPackageId
+  if (needTargetedStudentPackages && targetedPkgKeys.length > 0) {
+    const basePkgsList = Array.isArray(baseDoc?.packages)
+      ? (baseDoc!.packages as Record<string, any>[])
+      : [];
+    const ownHashRow = studentHashMap[studentSubUpper];
+    const ownBaseRow = Array.isArray(baseDoc?.participants)
+      ? (baseDoc!.participants as Record<string, any>[]).find(
+          (r) => String(r?.username || '').trim().toUpperCase() === studentSubUpper
+        )
+      : undefined;
+    const ownRow = ownHashRow || ownBaseRow;
+    const studentKelas = String(ownRow?.kelas || '').trim();
+    const draftPkgId = String(ownRow?.draftPackageId || '').trim();
+    const rawScheds = Array.isArray(schedulesDoc?.schedules)
+      ? (schedulesDoc!.schedules as Record<string, any>[])
+      : Array.isArray(baseDoc?.schedules)
+      ? (baseDoc!.schedules as Record<string, any>[])
+      : [];
+    const activeStudentSchs = rawScheds.filter(
+      (s) =>
+        s &&
+        typeof s === 'object' &&
+        Boolean(s.isActive) &&
+        (!studentKelas || doesServerKelasMatch(studentKelas, s.kelas))
+    );
+    const neededSet = new Set<string>();
+    const targetedKeySet = new Set(targetedPkgKeys);
+    if (draftPkgId && targetedKeySet.has(draftPkgId)) {
+      neededSet.add(draftPkgId);
+    }
+    const basePkgIds = new Set(
+      basePkgsList
+        .map((p) => String(p?.id || '').trim())
+        .filter(Boolean)
+    );
+    // Include any package key present in PACKAGES_HASH_KEY but absent from baseDoc.packages
+    for (const k of targetedPkgKeys) {
+      if (!basePkgIds.has(k)) {
+        neededSet.add(k);
+      }
+    }
+    for (const sch of activeStudentSchs) {
+      const schPkgId = String(sch.packageId || '').trim();
+      if (schPkgId && targetedKeySet.has(schPkgId)) {
+        neededSet.add(schPkgId);
+      }
+      const schTitleClean = cleanServerMapelTitle(sch.mapel);
+      if (schTitleClean) {
+        for (const p of basePkgsList) {
+          if (!p || typeof p !== 'object') continue;
+          const pid = String(p.id || '').trim();
+          if (!pid || !targetedKeySet.has(pid)) continue;
+          if (cleanServerMapelTitle(p.title) === schTitleClean) {
+            neededSet.add(pid);
+          }
+        }
+        const cand = buildServerSchedulePkgCandidates(sch.mapel, sch.kelas);
+        for (const cid of [cand.pkgId, ...cand.candidatePkgIds]) {
+          if (targetedKeySet.has(cid)) neededSet.add(cid);
+          const lowerCid = cid.toLowerCase();
+          if (targetedKeySet.has(lowerCid)) neededSet.add(lowerCid);
+        }
+      }
+    }
+    const keysToFetch = Array.from(neededSet);
+    const chunkSize = 3;
+    for (let i = 0; i < keysToFetch.length; i += chunkSize) {
+      const batchKeys = keysToFetch.slice(i, i + chunkSize);
+      const hmgetRes = await kvPipeline(kv, [
+        ['HMGET', PACKAGES_HASH_KEY, ...batchKeys],
+      ]);
+      if (hmgetRes.ok && Array.isArray(hmgetRes.results[0])) {
+        const vals = hmgetRes.results[0] as unknown[];
+        batchKeys.forEach((k, idx) => {
+          const parsed = parseKvJsonValue(vals[idx]);
+          if (parsed) {
+            packagesHashMap[k] = parsed as Record<string, any>;
+          }
+        });
+      } else {
+        for (const singleKey of batchKeys) {
+          const hgetRes = await kvPipeline(kv, [
+            ['HGET', PACKAGES_HASH_KEY, singleKey],
+          ]);
+          if (hgetRes.ok) {
+            const parsed = parseKvJsonValue(hgetRes.results[0]);
+            if (parsed) {
+              packagesHashMap[singleKey] = parsed as Record<string, any>;
+            }
+          }
+        }
+      }
+    }
+    // Preserve lightweight slim metadata for remaining base packages so sanitizeServerSchedules works accurately
+    for (const bPkg of basePkgsList) {
+      const bId = String(bPkg?.id || '').trim();
+      if (bId && !packagesHashMap[bId]) {
+        packagesHashMap[bId] = { ...bPkg, questions: [] };
       }
     }
   }
@@ -2990,8 +3145,11 @@ async function resolveSessionSigningSecret(
         globalThis.__SMADIP_CBT_SESSION_SECRET__ = agreedSecret;
         return agreedSecret;
       }
+      // KV is configured but failed transiently: return an ephemeral secret WITHOUT caching it into globalThis
+      // so the next request on this warm instance recovers cleanly from KV.
+      return generated;
     } catch {
-      // Fallback to in-memory secret if KV is transiently unreachable
+      return crypto.randomBytes(32).toString('hex');
     }
   }
 
@@ -3941,11 +4099,22 @@ function redactStorageForRole(
               rawTargetClass === 'SEMUA' ||
               rawTargetClass === 'SEMUA KELAS';
             includeQuestions = activeStudentSchedules.some((sch) => {
+              const schPkgId = String(sch.packageId || '').trim();
+              if (schPkgId && pkgId && schPkgId === pkgId) return true;
               const schTitleClean = cleanServerMapelTitle(sch.mapel);
               if (!schTitleClean || schTitleClean !== pkgTitleClean) return false;
               if (isClassAgnostic) return true;
-              if (doesServerKelasMatch(rawTargetClass, sch.kelas)) return true;
-              if (studentKelas && doesServerKelasMatch(studentKelas, rawTargetClass)) {
+              if (
+                doesServerKelasMatch(rawTargetClass, sch.kelas) ||
+                doesServerKelasMatch(sch.kelas, rawTargetClass)
+              ) {
+                return true;
+              }
+              if (
+                studentKelas &&
+                (doesServerKelasMatch(studentKelas, rawTargetClass) ||
+                  doesServerKelasMatch(rawTargetClass, studentKelas))
+              ) {
                 return true;
               }
               return false;
@@ -4339,7 +4508,12 @@ export default async function handler(req: any, res: any) {
 
     let data: Record<string, unknown> | null = null;
     if (kv) {
-      data = await readFromVercelKV(kv);
+      data = await readFromVercelKV(
+        kv,
+        session?.role === 'student'
+          ? { studentSub: session.sub }
+          : undefined
+      );
     }
     if (!data) {
       data = readFromFileOrMemory();
@@ -5036,10 +5210,13 @@ export default async function handler(req: any, res: any) {
           });
         }
 
-        const existing =
-          (kv ? await readFromVercelKV(kv) : null) ||
-          readFromFileOrMemory() ||
-          {};
+        let existing: Record<string, any> = {};
+        if (role !== 'student') {
+          existing =
+            (kv ? await readFromVercelKV(kv, { skipPackagesHash: true }) : null) ||
+            readFromFileOrMemory() ||
+            {};
+        }
 
         if (role === 'admin') {
           const cfg =
@@ -5212,67 +5389,129 @@ export default async function handler(req: any, res: any) {
         }
 
         if (role === 'student') {
-          const participantsList = Array.isArray(existing.participants)
-            ? sanitizeParticipantsList(existing.participants)
-            : [];
-          if (participantsList.length === 0) {
-            return res.status(404).json({
-              ok: false,
-              serverEmpty: true,
-              error: 'Data peserta server belum tersedia.',
-            });
+          const shortUser = shortenServerUsername(usernameUpper);
+          let fastStudentRow: Record<string, any> | null = null;
+          let fastSchedulesDoc: Record<string, unknown> | null = null;
+          let fastPkgMetaDoc: Record<string, unknown> | null = null;
+          let usedFastStudentPath = false;
+
+          if (kv) {
+            const fastPipe = await kvPipeline(kv, [
+              ['HMGET', STUDENTS_HASH_KEY, usernameUpper, shortUser],
+              ['GET', SCHEDULES_KEY],
+              ['HGET', PACKAGES_HASH_KEY, '__meta__'],
+            ]);
+            if (fastPipe.ok) {
+              const hmgetVals = Array.isArray(fastPipe.results[0])
+                ? (fastPipe.results[0] as unknown[])
+                : [];
+              const rowExact = parseKvJsonValue(hmgetVals[0]);
+              const rowShort = parseKvJsonValue(hmgetVals[1]);
+              fastStudentRow = (rowExact || rowShort) as Record<string, any> | null;
+              fastSchedulesDoc = parseKvJsonValue(fastPipe.results[1]);
+              fastPkgMetaDoc = parseKvJsonValue(fastPipe.results[2]);
+            }
           }
 
-          const shortUser = shortenServerUsername(usernameUpper);
-          let matchedIndex = participantsList.findIndex(
-            (p) =>
-              String(p.username || '').trim().toUpperCase() === usernameUpper ||
-              shortenServerUsername(p.username) === shortUser
+          const canCompleteWithFastRow = Boolean(
+            fastStudentRow &&
+              String(fastStudentRow.password || '').trim() !== '' &&
+              fastStudentRow.loginState !== 'Selesai' &&
+              fastSchedulesDoc &&
+              Array.isArray(fastSchedulesDoc.schedules)
           );
 
-          if (matchedIndex === -1) {
-            const nameMatches = participantsList
-              .map((p, idx) => ({ p, idx }))
-              .filter(
-                ({ p }) =>
-                  String(p.namaPeserta || '').trim().toUpperCase() === usernameUpper
-              );
-            if (nameMatches.length === 0) {
-              return res.status(401).json({
+          let row: Record<string, any> | undefined;
+          let matchedIndex = 0;
+          let participantsList: Record<string, any>[] = [];
+          let studentExistingDoc: Record<string, any> = {};
+
+          if (canCompleteWithFastRow && fastStudentRow) {
+            usedFastStudentPath = true;
+            const cleanFastRow = sanitizeParticipantsList([fastStudentRow])[0] || fastStudentRow;
+            row = cleanFastRow;
+            studentExistingDoc = {
+              schedules: fastSchedulesDoc!.schedules,
+              deletedScheduleIds: fastSchedulesDoc!.deletedScheduleIds,
+              deletedPackageIds: fastPkgMetaDoc?.deletedPackageIds,
+            };
+          } else {
+            studentExistingDoc =
+              (kv
+                ? await readFromVercelKV(kv, { skipPackagesHash: true })
+                : null) ||
+              readFromFileOrMemory() ||
+              {};
+            participantsList = Array.isArray(studentExistingDoc.participants)
+              ? sanitizeParticipantsList(studentExistingDoc.participants)
+              : [];
+            if (participantsList.length === 0) {
+              return res.status(404).json({
                 ok: false,
-                reason: 'not_found',
-                error: 'Username anda tidak terdaftar',
+                serverEmpty: true,
+                error: 'Data peserta server belum tersedia.',
               });
             }
-            const passwordMatched = nameMatches.filter(({ p, idx }) => {
-              const expectedPass =
-                String(p.password || '').trim() ||
-                getStudentFallbackPassword(idx);
-              return isServerPasswordMatch(expectedPass, passwordInput, true);
-            });
-            if (passwordMatched.length === 0) {
-              return res.status(401).json({
-                ok: false,
-                reason: 'invalid_password',
-                error: 'Password yang Anda masukkan salah.',
-              });
-            }
-            const lockedMatch = passwordMatched.find(({ p }) =>
-              isServerRowLockedByViolation(p)
+
+            matchedIndex = participantsList.findIndex(
+              (p) =>
+                String(p.username || '').trim().toUpperCase() === usernameUpper ||
+                shortenServerUsername(p.username) === shortUser
             );
-            if (lockedMatch) {
-              matchedIndex = lockedMatch.idx;
-            } else {
-              const nonActiveMatch = passwordMatched.find(
-                ({ p }) => !isServerRowStatusActive(p.status)
+
+            if (matchedIndex === -1) {
+              const nameMatches = participantsList
+                .map((p, idx) => ({ p, idx }))
+                .filter(
+                  ({ p }) =>
+                    String(p.namaPeserta || '').trim().toUpperCase() ===
+                    usernameUpper
+                );
+              if (nameMatches.length === 0) {
+                return res.status(401).json({
+                  ok: false,
+                  reason: 'not_found',
+                  error: 'Username anda tidak terdaftar',
+                });
+              }
+              const passwordMatched = nameMatches.filter(({ p, idx }) => {
+                const expectedPass =
+                  String(p.password || '').trim() ||
+                  getStudentFallbackPassword(idx);
+                return isServerPasswordMatch(expectedPass, passwordInput, true);
+              });
+              if (passwordMatched.length === 0) {
+                return res.status(401).json({
+                  ok: false,
+                  reason: 'invalid_password',
+                  error: 'Password yang Anda masukkan salah.',
+                });
+              }
+              const lockedMatch = passwordMatched.find(({ p }) =>
+                isServerRowLockedByViolation(p)
               );
-              matchedIndex = nonActiveMatch
-                ? nonActiveMatch.idx
-                : passwordMatched[0].idx;
+              if (lockedMatch) {
+                matchedIndex = lockedMatch.idx;
+              } else {
+                const nonActiveMatch = passwordMatched.find(
+                  ({ p }) => !isServerRowStatusActive(p.status)
+                );
+                matchedIndex = nonActiveMatch
+                  ? nonActiveMatch.idx
+                  : passwordMatched[0].idx;
+              }
             }
+            row = participantsList[matchedIndex];
           }
 
-          const row = participantsList[matchedIndex];
+          if (!row) {
+            return res.status(401).json({
+              ok: false,
+              reason: 'not_found',
+              error: 'Username anda tidak terdaftar',
+            });
+          }
+
           const expectedPass =
             String(row.password || '').trim() ||
             getStudentFallbackPassword(matchedIndex);
@@ -5305,29 +5544,31 @@ export default async function handler(req: any, res: any) {
 
           const rowUsername = String(row.username || '').trim().toUpperCase();
           const sanitizedLoginAdminSettings = sanitizeServerAdminSettings(
-            existing.adminSettings,
-            existing.deletedPackageIds
+            studentExistingDoc.adminSettings,
+            studentExistingDoc.deletedPackageIds
           );
-          const sanitizedLoginPackages = sanitizeServerPackages(
-            existing.packages,
-            existing.deletedPackageIds,
-            sanitizedLoginAdminSettings
-          );
+          const sanitizedLoginPackages = Array.isArray(studentExistingDoc.packages)
+            ? sanitizeServerPackages(
+                studentExistingDoc.packages,
+                studentExistingDoc.deletedPackageIds,
+                sanitizedLoginAdminSettings
+              )
+            : [];
           const sanitizedExistingSchedules = sanitizeServerSchedules(
-            existing.schedules,
-            existing.deletedScheduleIds,
+            studentExistingDoc.schedules,
+            studentExistingDoc.deletedScheduleIds,
             sanitizedLoginPackages,
-            existing.deletedPackageIds,
+            studentExistingDoc.deletedPackageIds,
             sanitizedLoginAdminSettings
           );
-          if (row.loginState === 'Selesai') {
+          if (!usedFastStudentPath && row.loginState === 'Selesai') {
             const rowKelas = normalizeServerKelas(row.kelas);
             const allSchedules = sanitizedExistingSchedules;
             const activeClassSchedules = allSchedules.filter(
               (s) => s && s.isActive && doesServerKelasMatch(rowKelas, s.kelas)
             );
-            const resultsList = Array.isArray(existing.resultsHistory)
-              ? (existing.resultsHistory as Record<string, any>[])
+            const resultsList = Array.isArray(studentExistingDoc.resultsHistory)
+              ? (studentExistingDoc.resultsHistory as Record<string, any>[])
               : [];
             const completedTitles = new Set(
               resultsList
@@ -5368,14 +5609,19 @@ export default async function handler(req: any, res: any) {
             ),
           };
           if (kv) {
-            await kvPipeline(kv, [
+            const nonceWriteCmd: unknown[][] = [
               [
                 'HSET',
                 STUDENTS_HASH_KEY,
                 rowUsername,
                 JSON.stringify(updatedLoginRow),
               ],
-            ]).catch(() => {});
+            ];
+            let nonceWrite = await kvPipeline(kv, nonceWriteCmd);
+            if (!nonceWrite.ok) {
+              await new Promise((resolve) => setTimeout(resolve, 150));
+              nonceWrite = await kvPipeline(kv, nonceWriteCmd);
+            }
             const cached = globalThis.__SMADIP_CBT_MEM_STORE__;
             if (cached && Array.isArray(cached.participants)) {
               cached.participants = (
@@ -5393,10 +5639,16 @@ export default async function handler(req: any, res: any) {
                 : r
             );
             writeToFileAndMemory({
-              ...existing,
+              ...studentExistingDoc,
               participants: updatedLocalParticipants,
             });
           }
+
+          const {
+            password: _omitPw,
+            activeSessionNonce: _omitNonce,
+            ...safeOwnRow
+          } = updatedLoginRow;
 
           const token = createSessionToken(
             'student',
@@ -5410,6 +5662,7 @@ export default async function handler(req: any, res: any) {
             role: 'student',
             serverTime: loginNowTs,
             schedules: sanitizedExistingSchedules,
+            ownRow: safeOwnRow,
             account: {
               username: rowUsername,
               namaPeserta: row.namaPeserta,
@@ -5446,7 +5699,7 @@ export default async function handler(req: any, res: any) {
         }
 
         const existing =
-          (kv ? await readFromVercelKV(kv) : null) ||
+          (kv ? await readFromVercelKV(kv, { studentSub: reqUsername }) : null) ||
           readFromFileOrMemory() ||
           {};
         const participantsList = Array.isArray(existing.participants)
@@ -5577,11 +5830,82 @@ export default async function handler(req: any, res: any) {
           });
         }
 
+        // Resolve matching exam package and redact answer keys before returning
+        const matchedTitleClean = cleanServerMapelTitle(matchedSchedule.mapel);
+        const pickVerifyPkg = (candidates: Record<string, any>[]) => {
+          const nonEmpty = candidates.filter(
+            (p) => p && getServerRealQuestions(p.questions).length > 0
+          );
+          if (nonEmpty.length === 0) return undefined;
+          nonEmpty.sort((a, b) => {
+            const tsA =
+              typeof a.questionsUpdatedAt === 'number' ? a.questionsUpdatedAt : 0;
+            const tsB =
+              typeof b.questionsUpdatedAt === 'number' ? b.questionsUpdatedAt : 0;
+            if (tsA !== tsB) return tsB - tsA;
+            return (
+              getServerRealQuestions(b.questions).length -
+              getServerRealQuestions(a.questions).length
+            );
+          });
+          return nonEmpty[0];
+        };
+        const isAgnostic = (tc: unknown) => {
+          const r = String(tc || '').trim().toUpperCase();
+          return !r || r === 'SEMUA' || r === 'SEMUA KELAS';
+        };
+        const matchedSchPkgId = String(matchedSchedule.packageId || '').trim();
+        let matchedVerifyPkg =
+          (matchedSchPkgId
+            ? pickVerifyPkg(
+                sanitizedVerifyPackages.filter(
+                  (p) => p && String(p.id || '').trim() === matchedSchPkgId
+                )
+              )
+            : undefined) ||
+          pickVerifyPkg(
+            sanitizedVerifyPackages.filter(
+              (p) =>
+                p &&
+                cleanServerMapelTitle(p.title) === matchedTitleClean &&
+                (doesServerKelasMatch(matchedSchedule.kelas, p.targetClass) ||
+                  doesServerKelasMatch(p.targetClass, matchedSchedule.kelas) ||
+                  doesServerKelasMatch(studentKelas, p.targetClass) ||
+                  doesServerKelasMatch(p.targetClass, studentKelas))
+            )
+          ) ||
+          pickVerifyPkg(
+            sanitizedVerifyPackages.filter(
+              (p) =>
+                p &&
+                cleanServerMapelTitle(p.title) === matchedTitleClean &&
+                isAgnostic(p.targetClass)
+            )
+          );
+
+        const safeVerifiedPkg = matchedVerifyPkg
+          ? {
+              ...matchedVerifyPkg,
+              questions: getServerRealQuestions(matchedVerifyPkg.questions).map(
+                (q: any) => redactQuestionForStudent(q)
+              ),
+            }
+          : undefined;
+
+        const {
+          password: _omitPw,
+          activeSessionNonce: _omitNonce,
+          ...safeVerifyRow
+        } = studentRow;
+
         return res.status(200).json({
           ok: true,
           serverTime: Date.now(),
           participantStatus: 'Active',
           schedule: matchedSchedule,
+          schedules: allSchedules,
+          ownRow: safeVerifyRow,
+          ...(safeVerifiedPkg ? { examPackage: safeVerifiedPkg } : {}),
         });
       }
 
@@ -5757,10 +6081,18 @@ export default async function handler(req: any, res: any) {
                 examDeadlineAt = nowTs + clampedRem * 1000;
               }
 
+              const effectiveVCount =
+                typeof studentRow.violationCount === 'number' &&
+                studentRow.violationCount > 0 &&
+                studentRow.violationCount < 6
+                  ? studentRow.violationCount
+                  : 0;
+
               const updatedRow: Record<string, any> = {
                 ...studentRow,
                 loginState: 'Sedang Mengerjakan',
                 requestReset: false,
+                violationCount: effectiveVCount,
                 examStartedAt,
                 examDeadlineAt,
                 loginUpdatedAt: Math.max(
@@ -5769,6 +6101,13 @@ export default async function handler(req: any, res: any) {
                 ),
                 ...(packageId ? { draftPackageId: packageId } : {}),
               };
+              if (effectiveVCount === 0) {
+                delete updatedRow.violationPackageId;
+              }
+              if (typeof studentRow.violationCount === 'number' && studentRow.violationCount >= 6) {
+                delete updatedRow.draftAnswers;
+                delete updatedRow.draftRemainingSeconds;
+              }
               delete updatedRow.violationReason;
               delete updatedRow.violationAt;
               delete updatedRow.violationSchema;
@@ -5848,6 +6187,339 @@ export default async function handler(req: any, res: any) {
           examStartedAt: startResult.examStartedAt,
           examDeadlineAt: startResult.examDeadlineAt,
           remainingSeconds: startResult.remainingSeconds,
+        });
+      }
+
+      // 2C. Server-authoritative Violation Locking & 6/6 Automatic Answer Wipe
+      if (action === 'report_violation') {
+        const reqUsername = String(body.username || '').trim().toUpperCase();
+        const rawReason = String(body.reason || '').trim();
+        const cleanReason = (
+          rawReason || 'Pelanggaran aturan keamanan ujian CBT'
+        ).slice(0, 300);
+        const packageId = String(body.packageId || '').trim();
+        const incomingDraftAnswers =
+          body.draftAnswers &&
+          typeof body.draftAnswers === 'object' &&
+          !Array.isArray(body.draftAnswers)
+            ? (body.draftAnswers as Record<string, any>)
+            : undefined;
+        const incomingRemainingSecs =
+          typeof body.remainingSeconds === 'number' &&
+          Number.isFinite(body.remainingSeconds) &&
+          body.remainingSeconds > 0
+            ? Math.round(body.remainingSeconds)
+            : undefined;
+
+        if (
+          !session ||
+          session.role !== 'student' ||
+          session.sub !== reqUsername
+        ) {
+          return res.status(401).json({
+            ok: false,
+            reason: 'unauthorized',
+            error: 'Sesi login peserta tidak valid untuk mencatat pelanggaran.',
+          });
+        }
+
+        const violationResult = await enqueueScopedWrite(
+          kv ? reqUsername : null,
+          () =>
+            withKvScopedLock(kv, `${LOCK_KEY}:student:${reqUsername}`, async () => {
+              const serverNow = Date.now();
+              const timeStr = new Date(serverNow).toLocaleTimeString('id-ID', {
+                timeZone: 'Asia/Jakarta',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              });
+
+              let fullDoc: Record<string, unknown> | null = null;
+              let studentRow: Record<string, any> | undefined;
+
+              if (kv) {
+                const pipe = await kvPipeline(kv, [
+                  ['HGET', STUDENTS_HASH_KEY, reqUsername],
+                ]);
+                if (pipe.ok) {
+                  const parsedStudent = parseKvJsonValue(pipe.results[0]);
+                  if (parsedStudent) {
+                    studentRow = parsedStudent as Record<string, any>;
+                  }
+                }
+                if (!studentRow) {
+                  fullDoc = await readFromVercelKV(kv, { skipPackagesHash: true });
+                }
+              }
+
+              if (!studentRow) {
+                if (!fullDoc) {
+                  fullDoc = readFromFileOrMemory() || {};
+                }
+                const list = Array.isArray(fullDoc.participants)
+                  ? sanitizeParticipantsList(fullDoc.participants)
+                  : [];
+                studentRow = list.find(
+                  (p) =>
+                    String(p.username || '').trim().toUpperCase() === reqUsername
+                );
+              }
+
+              if (!studentRow) {
+                return { statusCode: 404, error: 'Data peserta tidak ditemukan.' };
+              }
+              if (
+                session.sid &&
+                (Boolean(kv) || !process.env.VERCEL) &&
+                studentRow.activeSessionNonce &&
+                studentRow.activeSessionNonce !== session.sid
+              ) {
+                return {
+                  statusCode: 401,
+                  reason: 'session_replaced',
+                  error:
+                    'Sesi Anda dihentikan karena akun ini login di perangkat lain.',
+                };
+              }
+
+              // Deduplicate rapid double-fires within 2.5s when already locked
+              const prevVTs =
+                typeof studentRow.violationTimestamp === 'number'
+                  ? studentRow.violationTimestamp
+                  : 0;
+              if (
+                studentRow.loginState === 'Terkunci (Pelanggaran)' &&
+                prevVTs > 0 &&
+                serverNow - prevVTs < 2500
+              ) {
+                const existingVCount =
+                  typeof studentRow.violationCount === 'number'
+                    ? studentRow.violationCount
+                    : 1;
+                const {
+                  password: _op,
+                  activeSessionNonce: _on,
+                  ...safeExisting
+                } = studentRow;
+                return {
+                  statusCode: 200,
+                  ok: true,
+                  serverNow,
+                  violationCount: existingVCount,
+                  violationReason: String(studentRow.violationReason || ''),
+                  violationAt: String(studentRow.violationAt || timeStr),
+                  violationTimestamp: prevVTs,
+                  answersWiped: existingVCount >= 6,
+                  participant: safeExisting,
+                };
+              }
+
+              const effectiveResetAt = Math.max(
+                typeof studentRow.lastResetAt === 'number'
+                  ? studentRow.lastResetAt
+                  : 0,
+                typeof studentRow.violationResetAt === 'number'
+                  ? studentRow.violationResetAt
+                  : 0
+              );
+              const vResetAt =
+                typeof studentRow.violationResetAt === 'number'
+                  ? studentRow.violationResetAt
+                  : 0;
+              const wasClearedByProctor = vResetAt > 0 && vResetAt >= prevVTs;
+              const targetPkgId =
+                packageId ||
+                String(studentRow.draftPackageId || '').trim() ||
+                String(studentRow.violationPackageId || '').trim();
+              const samePkg =
+                !targetPkgId ||
+                !studentRow.violationPackageId ||
+                studentRow.violationPackageId === targetPkgId;
+
+              const baseVCount =
+                studentRow.loginState !== 'Selesai' &&
+                !wasClearedByProctor &&
+                samePkg &&
+                typeof studentRow.violationCount === 'number' &&
+                studentRow.violationCount > 0 &&
+                studentRow.violationCount < 6
+                  ? studentRow.violationCount
+                  : 0;
+              const nextViolationCount = Math.min(6, baseVCount + 1);
+              const shouldWipe = nextViolationCount >= 6;
+
+              const formattedReason = shouldWipe
+                ? `Pelanggaran ${nextViolationCount}/6 (Batas Maksimal — Seluruh Jawaban Dihapus Otomatis): ${cleanReason}`
+                : `Pelanggaran ${nextViolationCount}/6: ${cleanReason}`;
+
+              const updatedRow: Record<string, any> = {
+                ...studentRow,
+                loginState: 'Terkunci (Pelanggaran)',
+                requestReset: true,
+                violationReason: formattedReason,
+                violationAt: timeStr,
+                violationSchema: 3,
+                violationTimestamp: serverNow,
+                violationCount: nextViolationCount,
+                loginUpdatedAt: Math.max(
+                  Number(studentRow.loginUpdatedAt) || 0,
+                  serverNow
+                ),
+                draftUpdatedAt: Math.max(
+                  Number(studentRow.draftUpdatedAt) || 0,
+                  serverNow
+                ),
+              };
+              if (targetPkgId) {
+                updatedRow.violationPackageId = targetPkgId;
+              }
+
+              if (shouldWipe) {
+                delete updatedRow.draftAnswers;
+                delete updatedRow.draftPackageId;
+                delete updatedRow.draftRemainingSeconds;
+                delete updatedRow.examStartedAt;
+                delete updatedRow.examDeadlineAt;
+              } else {
+                const existStartedAt =
+                  typeof updatedRow.examStartedAt === 'number'
+                    ? updatedRow.examStartedAt
+                    : 0;
+                const existDeadlineAt =
+                  typeof updatedRow.examDeadlineAt === 'number'
+                    ? updatedRow.examDeadlineAt
+                    : 0;
+                if (
+                  existStartedAt > effectiveResetAt &&
+                  existDeadlineAt > existStartedAt
+                ) {
+                  const computedRem = Math.max(
+                    1,
+                    Math.ceil((existDeadlineAt - serverNow) / 1000)
+                  );
+                  const existingDraftRem =
+                    typeof updatedRow.draftRemainingSeconds === 'number' &&
+                    updatedRow.draftRemainingSeconds > 0
+                      ? updatedRow.draftRemainingSeconds
+                      : undefined;
+                  const candidateRem =
+                    incomingRemainingSecs !== undefined
+                      ? Math.min(computedRem, incomingRemainingSecs)
+                      : computedRem;
+                  updatedRow.draftRemainingSeconds =
+                    existingDraftRem !== undefined
+                      ? Math.min(existingDraftRem, candidateRem)
+                      : candidateRem;
+                } else if (incomingRemainingSecs !== undefined) {
+                  updatedRow.draftRemainingSeconds = incomingRemainingSecs;
+                }
+                delete updatedRow.examStartedAt;
+                delete updatedRow.examDeadlineAt;
+
+                if (targetPkgId) {
+                  updatedRow.draftPackageId = targetPkgId;
+                }
+                const existingAns =
+                  updatedRow.draftAnswers &&
+                  typeof updatedRow.draftAnswers === 'object'
+                    ? (updatedRow.draftAnswers as Record<string, any>)
+                    : {};
+                if (incomingDraftAnswers) {
+                  updatedRow.draftAnswers = {
+                    ...existingAns,
+                    ...incomingDraftAnswers,
+                  };
+                }
+              }
+
+              if (kv) {
+                const pipeRes = await kvPipeline(kv, [
+                  [
+                    'HSET',
+                    STUDENTS_HASH_KEY,
+                    reqUsername,
+                    JSON.stringify(updatedRow),
+                  ],
+                  ['SET', META_KEY, JSON.stringify({ updatedAt: serverNow })],
+                ]);
+                if (!pipeRes.ok) {
+                  return { statusCode: 503, kvWriteOk: false };
+                }
+                const cached = globalThis.__SMADIP_CBT_MEM_STORE__;
+                if (cached && typeof cached === 'object') {
+                  if (Array.isArray(cached.participants)) {
+                    cached.participants = (
+                      cached.participants as Record<string, any>[]
+                    ).map((r) =>
+                      String(r?.username || '').trim().toUpperCase() ===
+                      reqUsername
+                        ? updatedRow
+                        : r
+                    );
+                  }
+                  cached.updatedAt = serverNow;
+                }
+              } else {
+                const base = fullDoc || readFromFileOrMemory() || {};
+                const baseParticipants = Array.isArray(base.participants)
+                  ? sanitizeParticipantsList(base.participants)
+                  : [];
+                const mergedDoc = {
+                  ...base,
+                  participants: baseParticipants.map((r) =>
+                    String(r?.username || '').trim().toUpperCase() ===
+                    reqUsername
+                      ? updatedRow
+                      : r
+                  ),
+                  updatedAt: serverNow,
+                };
+                writeToFileAndMemory(mergedDoc);
+              }
+
+              const {
+                password: _op,
+                activeSessionNonce: _on,
+                ...safeUpdatedRow
+              } = updatedRow;
+              return {
+                statusCode: 200,
+                ok: true,
+                serverNow,
+                violationCount: nextViolationCount,
+                violationReason: formattedReason,
+                violationAt: timeStr,
+                violationTimestamp: serverNow,
+                answersWiped: shouldWipe,
+                participant: safeUpdatedRow,
+              };
+            })
+        );
+
+        if (violationResult.statusCode !== 200) {
+          return res.status(violationResult.statusCode).json({
+            ok: false,
+            engine,
+            serverTime: Date.now(),
+            ...(violationResult.reason ? { reason: violationResult.reason } : {}),
+            error:
+              violationResult.error ||
+              'Gagal mencatat data pelanggaran ke server.',
+          });
+        }
+
+        return res.status(200).json({
+          ok: true,
+          engine,
+          serverTime: violationResult.serverNow,
+          updatedAt: violationResult.serverNow,
+          violationCount: violationResult.violationCount,
+          violationReason: violationResult.violationReason,
+          violationAt: violationResult.violationAt,
+          violationTimestamp: violationResult.violationTimestamp,
+          answersWiped: violationResult.answersWiped,
+          participant: violationResult.participant,
         });
       }
 
@@ -7228,11 +7900,21 @@ export default async function handler(req: any, res: any) {
       const hasPackagesMutation =
         body.packages !== undefined ||
         body.packagePatch !== undefined ||
+        body.packageQuestionAppend !== undefined ||
         packagesCleanedBySanitizer ||
         (Array.isArray(body.deletedPackageIds) &&
           body.deletedPackageIds.length > 0);
       const changedPackageIds =
-        body.packagePatch !== undefined && body.packages === undefined
+        body.packageQuestionAppend !== undefined &&
+        body.packages === undefined &&
+        body.packagePatch === undefined
+          ? [
+              String(
+                (body.packageQuestionAppend as Record<string, any>)?.packageId ||
+                  ''
+              ).trim(),
+            ].filter(Boolean)
+          : body.packagePatch !== undefined && body.packages === undefined
           ? (Array.isArray(body.packagePatch)
               ? body.packagePatch
               : [body.packagePatch]

@@ -3016,6 +3016,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           durationMinutes: Number(mapel.alokasiMenit) || existing.durationMinutes || 90,
           subtest: String(mapel.kategori ?? existing.subtest ?? 'Wajib Umum'),
           targetClass: targetClass,
+          ...(mapel.simulasiWhitelistedV4 === true ||
+          existing.simulasiWhitelistedV4 === true ||
+          cleanedQuestions.length > 0
+            ? { simulasiWhitelistedV4: true }
+            : {}),
           questions: cleanedQuestions,
         });
       } else if (!processedPkgIds.has(newPkgId)) {
@@ -3028,6 +3033,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           subtest: String(mapel.kategori ?? 'Wajib Umum'),
           durationMinutes: Number(mapel.alokasiMenit) || 90,
           targetClass: targetClass,
+          ...(mapel.simulasiWhitelistedV4 === true
+            ? { simulasiWhitelistedV4: true }
+            : {}),
           questions: [],
         });
       }
@@ -3099,6 +3107,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     const updatedSelectedPackage: ExamPackage = {
       ...selectedPackage,
       targetClass: preservedClass,
+      ...(selectedPackage.simulasiWhitelistedV4 === true || renumbered.length > 0
+        ? { simulasiWhitelistedV4: true }
+        : {}),
       questions: renumbered,
       questionsUpdatedAt: Date.now(),
     };

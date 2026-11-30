@@ -42,7 +42,8 @@ interface LoginViewProps {
       ruang?: string;
       status?: string;
     },
-    serverSchedules?: AdminScheduleItem[]
+    serverSchedules?: AdminScheduleItem[],
+    serverOwnRow?: Record<string, any>
   ) => void;
   onOpenProctorModal?: () => void;
   participants?: ProctorParticipantRow[];
@@ -250,6 +251,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         }
       | undefined;
     let serverAuthSchedules: AdminScheduleItem[] | undefined;
+    let serverAuthOwnRow: Record<string, any> | undefined;
     try {
       const authRes = await authenticateWithServer({
         role: 'student',
@@ -260,6 +262,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
       if (authRes.ok) {
         serverAuthPassed = true;
         serverAuthAccount = authRes.account;
+        serverAuthOwnRow = authRes.ownRow;
         serverAuthSchedules = Array.isArray(authRes.schedules)
           ? authRes.schedules
           : undefined;
@@ -268,16 +271,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
         )
           .trim()
           .toUpperCase();
-        // Refresh local participant list so confirmation page has fresh server data
+        // Refresh participant/package state in the background so login transition is instant
         if (onRefreshParticipants) {
-          try {
-            const freshList = await onRefreshParticipants();
-            if (Array.isArray(freshList) && freshList.length > 0) {
-              row = findMatched(freshList) || row;
-            }
-          } catch {
-            // ignore secondary refresh error
-          }
+          onRefreshParticipants().catch(() => {});
         }
       } else if (authRes.serverEmpty) {
         setErrorMsg(
@@ -330,7 +326,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     setErrorMsg('');
     onClearSessionNotice?.();
-    onLoginSuccess(finalLoginUsername, serverAuthAccount, serverAuthSchedules);
+    onLoginSuccess(
+      finalLoginUsername,
+      serverAuthAccount,
+      serverAuthSchedules,
+      serverAuthOwnRow
+    );
   };
 
   return (

@@ -131,7 +131,9 @@ interface ParticipantConfirmationProps {
   onRefreshToken: () => void;
   onSyncRemoteData?: (data: {
     packages?: ExamPackage[];
+    verifiedPackage?: ExamPackage;
     schedules?: AdminScheduleItem[];
+    ownRow?: Record<string, any>;
     activeToken?: string;
     tokenUpdatedAt?: number;
   }) => void;
@@ -414,6 +416,23 @@ export const ParticipantConfirmationView: React.FC<ParticipantConfirmationProps>
         if (verifyRes.schedule) {
           remoteActiveSchedule = verifyRes.schedule;
         }
+        if (
+          verifyRes.examPackage &&
+          getRealQuestions(verifyRes.examPackage).length > 0
+        ) {
+          resolvedPkg = verifyRes.examPackage;
+        }
+        if (
+          verifyRes.examPackage ||
+          verifyRes.schedules ||
+          verifyRes.ownRow
+        ) {
+          onSyncRemoteData?.({
+            verifiedPackage: verifyRes.examPackage,
+            schedules: verifyRes.schedules,
+            ownRow: verifyRes.ownRow,
+          });
+        }
       } else if (!verifyRes.networkError) {
         if (verifyRes.reason === 'unauthorized') {
           serverSessionUnauthorized = true;
@@ -433,66 +452,79 @@ export const ParticipantConfirmationView: React.FC<ParticipantConfirmationProps>
         isTokenValid = localTokenMatches;
       }
 
-      // Refresh latest schedules & packages from server so newly uploaded Bank Soal is picked up immediately
-      const res = await fetchVercelStorage({ force: true });
-      if (res.ok && res.data) {
-        onSyncRemoteData?.({
-          packages: res.data.packages,
-          schedules: res.data.schedules,
-          activeToken: res.data.activeToken,
-          tokenUpdatedAt: res.data.tokenUpdatedAt,
-        });
+      // If verify_exam_entry already delivered a verified non-empty examPackage, no redundant full-DB fetch is needed.
+      // Only fetch /api/storage when questions are still empty or verify had a network fallback.
+      const needsSecondaryStorageFetch =
+        Boolean(verifyRes.networkError) ||
+        !resolvedPkg ||
+        getRealQuestions(resolvedPkg).length === 0;
 
-        // Double-check live participant status from server list
-        if (Array.isArray(res.data.participants) && cleanStudentUser) {
-          const liveRow = res.data.participants.find(
-            (p) => p?.username?.trim().toUpperCase() === cleanStudentUser
-          );
-          if (liveRow && !isParticipantStatusActive(liveRow.status)) {
-            setError(
-              'Akses Ditolak: Status peserta Anda telah dinonaktifkan (Non Active) pada menu Kelompok Tes. Silakan hubungi Proktor atau Administrator.'
+      if (needsSecondaryStorageFetch) {
+        const res = await fetchVercelStorage({ force: true });
+        if (res.ok && res.data) {
+          onSyncRemoteData?.({
+            packages: res.data.packages,
+            schedules: res.data.schedules,
+            activeToken: res.data.activeToken,
+            tokenUpdatedAt: res.data.tokenUpdatedAt,
+          });
+
+          // Double-check live participant status from server list
+          if (Array.isArray(res.data.participants) && cleanStudentUser) {
+            const liveRow = res.data.participants.find(
+              (p) => p?.username?.trim().toUpperCase() === cleanStudentUser
             );
-            return;
+            if (liveRow && !isParticipantStatusActive(liveRow.status)) {
+              setError(
+                'Akses Ditolak: Status peserta Anda telah dinonaktifkan (Non Active) pada menu Kelompok Tes. Silakan hubungi Proktor atau Administrator.'
+              );
+              return;
+            }
           }
-        }
 
-        if (verifyRes.networkError) {
-          const serverToken = String(res.data.activeToken || '')
-            .replace(/\s+/g, '')
-            .toUpperCase();
-          if (serverToken && cleanInput === serverToken) {
-            isTokenValid = true;
+          if (verifyRes.networkError) {
+            const serverToken = String(res.data.activeToken || '')
+              .replace(/\s+/g, '')
+              .toUpperCase();
+            if (serverToken && cleanInput === serverToken) {
+              isTokenValid = true;
+            }
           }
-        }
 
-        if (Array.isArray(res.data.schedules)) {
-          const remoteActiveList = res.data.schedules.filter((s) => Boolean(s && s.isActive));
-          const exactRemote = remoteActiveList.filter((s) =>
-            doesKelasMatch(studentKelas, s.kelas)
-          );
-          const matchingSelected = (remoteActiveSchedule || selectedSchedule)
-            ? exactRemote.find(
-                (s) => s.id === (remoteActiveSchedule || selectedSchedule)?.id
-              )
-            : undefined;
-          const firstUncompletedRemote = exactRemote.find(
-            (s) => !isScheduleCompleted(s)
-          );
-          remoteActiveSchedule =
-            matchingSelected ||
-            firstUncompletedRemote ||
-            exactRemote[0] ||
-            undefined;
-        }
-        if (
-          remoteActiveSchedule &&
-          Array.isArray(res.data.packages) &&
-          res.data.packages.length > 0
-        ) {
-          resolvedPkg = resolvePackageForSchedule(
-            remoteActiveSchedule,
-            res.data.packages
-          );
+          if (Array.isArray(res.data.schedules)) {
+            const remoteActiveList = res.data.schedules.filter((s) =>
+              Boolean(s && s.isActive)
+            );
+            const exactRemote = remoteActiveList.filter((s) =>
+              doesKelasMatch(studentKelas, s.kelas)
+            );
+            const matchingSelected = (remoteActiveSchedule || selectedSchedule)
+              ? exactRemote.find(
+                  (s) => s.id === (remoteActiveSchedule || selectedSchedule)?.id
+                )
+              : undefined;
+            const firstUncompletedRemote = exactRemote.find(
+              (s) => !isScheduleCompleted(s)
+            );
+            remoteActiveSchedule =
+              matchingSelected ||
+              firstUncompletedRemote ||
+              exactRemote[0] ||
+              undefined;
+          }
+          if (
+            remoteActiveSchedule &&
+            Array.isArray(res.data.packages) &&
+            res.data.packages.length > 0
+          ) {
+            const fetchedPkg = resolvePackageForSchedule(
+              remoteActiveSchedule,
+              res.data.packages
+            );
+            if (fetchedPkg && getRealQuestions(fetchedPkg).length > 0) {
+              resolvedPkg = fetchedPkg;
+            }
+          }
         }
       }
     } catch {

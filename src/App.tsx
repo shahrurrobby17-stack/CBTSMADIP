@@ -59,6 +59,7 @@ import {
   hasAuthSessionToken,
   onSessionReplaced,
   pullStorageFromUrl,
+  reportViolationToServer,
   requestResetFromServer,
   saveVercelStorage,
   startExamOnServer,
@@ -1555,6 +1556,7 @@ export default function App() {
   const isSyncInFlightRef = useRef<boolean>(false);
   const syncInFlightPromiseRef = useRef<Promise<ProctorParticipantRow[]> | null>(null);
   const syncInFlightAuthRoleRef = useRef<string | null>(null);
+  const lastSyncedAuthRoleRef = useRef<string | null>(null);
   const lastSyncAttemptAtRef = useRef<number>(0);
   const resultsClearedAtRef = useRef<number>(0);
 
@@ -3038,12 +3040,14 @@ export default function App() {
 
       const runSync = async (): Promise<ProctorParticipantRow[]> => {
       try {
+        const roleChangedSinceLastSync =
+          currentAuthRole !== lastSyncedAuthRoleRef.current;
         const res = await fetchVercelStorage({
           since:
-            !isForced && isHydratedFromCloud.current
+            !isForced && !roleChangedSinceLastSync && isHydratedFromCloud.current
               ? latestUpdatedAtRef.current
               : undefined,
-          force: isForced,
+          force: isForced || roleChangedSinceLastSync,
         });
         if (!res.ok) return participantsRef.current;
         if (
@@ -3061,6 +3065,7 @@ export default function App() {
         );
 
         if (res.unchanged) {
+          lastSyncedAuthRoleRef.current = currentAuthRole;
           setLastSyncedLabel(
             new Date().toLocaleTimeString('id-ID', {
               hour: '2-digit',
@@ -3072,6 +3077,7 @@ export default function App() {
           return participantsRef.current;
         }
 
+        lastSyncedAuthRoleRef.current = currentAuthRole;
         const authRole = getAuthSessionRole();
         const isAdminStage =
           stageRef.current === 'admin_dashboard' || authRole === 'admin';
@@ -4270,9 +4276,11 @@ export default function App() {
     : undefined;
 
   const selectedPackage: ExamPackage =
-    pkgBySchedule ||
-    pkgBySelectedId ||
-    FALLBACK_EMPTY_PACKAGE;
+    (pkgBySchedule && getRealQuestionsCount(pkgBySchedule) > 0
+      ? pkgBySchedule
+      : pkgBySelectedId && getRealQuestionsCount(pkgBySelectedId) > 0
+      ? pkgBySelectedId
+      : pkgBySchedule || pkgBySelectedId) || FALLBACK_EMPTY_PACKAGE;
 
   const effectiveExamPackage: ExamPackage =
     stage === 'exam_running' &&
@@ -4795,8 +4803,9 @@ export default function App() {
       hasActiveFinishMutexRef.current = false;
       setLockedRunningPackage(null);
       setActiveServerDeadlineMs(undefined);
-      const nowTs = Date.now();
-      const timeStr = new Date().toLocaleTimeString('id-ID', {
+      const nowTs = Math.max(getServerNow(), Date.now());
+      const timeStr = new Date(nowTs).toLocaleTimeString('id-ID', {
+        timeZone: 'Asia/Jakarta',
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
@@ -4837,7 +4846,10 @@ export default function App() {
           ? localDraft.violationCount
           : 0;
 
-      const nextViolationCount = Math.max(prevRowVCount, prevLocalVCount) + 1;
+      const nextViolationCount = Math.min(
+        MAX_VIOLATION_LIMIT,
+        Math.max(prevRowVCount, prevLocalVCount) + 1
+      );
       const shouldWipeAnswers = nextViolationCount >= MAX_VIOLATION_LIMIT;
 
       const currentAnswersSnapshot = { ...answersRef.current };
@@ -4876,72 +4888,223 @@ export default function App() {
       // even if mobile connectivity drops momentarily while switching apps.
       const capturedViolationToken = getAuthSessionToken();
 
-      handleUpdateParticipants(
-        (prev) => {
-          const exists = prev.some(
-            (row) => row.username.trim().toUpperCase() === cleanUser
+      const buildOptimisticViolationList = (
+        prev: ProctorParticipantRow[]
+      ): ProctorParticipantRow[] => {
+        const exists = prev.some(
+          (row) => row.username.trim().toUpperCase() === cleanUser
+        );
+        const nextList: ProctorParticipantRow[] = exists
+          ? prev.map((row) =>
+              row.username.trim().toUpperCase() === cleanUser
+                ? {
+                    ...row,
+                    loginState: 'Terkunci (Pelanggaran)',
+                    requestReset: true,
+                    violationReason: formattedReason,
+                    violationAt: timeStr,
+                    violationSchema: 3,
+                    violationTimestamp: nowTs,
+                    violationCount: nextViolationCount,
+                    violationPackageId: currentPkgId,
+                    draftAnswers: shouldWipeAnswers
+                      ? undefined
+                      : currentAnswersSnapshot,
+                    draftPackageId: shouldWipeAnswers ? undefined : currentPkgId,
+                    draftRemainingSeconds: shouldWipeAnswers
+                      ? undefined
+                      : currentRemainingSecs,
+                  }
+                : row
+            )
+          : [
+              {
+                id: `p_viol_${nowTs}`,
+                selected: false,
+                status: 'Active',
+                kodeTes: 'SAS26SMADIP1',
+                username: cleanUser,
+                namaPeserta: participant.fullName,
+                kelompok: '1',
+                kelas: participant.kelas || 'X',
+                loginState: 'Terkunci (Pelanggaran)',
+                requestReset: true,
+                violationReason: formattedReason,
+                violationAt: timeStr,
+                violationSchema: 3,
+                violationTimestamp: nowTs,
+                violationCount: nextViolationCount,
+                violationPackageId: currentPkgId,
+                draftAnswers: shouldWipeAnswers
+                  ? undefined
+                  : currentAnswersSnapshot,
+                draftPackageId: shouldWipeAnswers ? undefined : currentPkgId,
+                draftRemainingSeconds: shouldWipeAnswers
+                  ? undefined
+                  : currentRemainingSecs,
+              },
+              ...prev,
+            ];
+        return sanitizeParticipantRows(nextList);
+      };
+
+      if (capturedViolationToken) {
+        // Update local state optimistically without firing a competing participantPatch write
+        const nextLocalRows = buildOptimisticViolationList(
+          participantsRef.current
+        );
+        participantsRef.current = nextLocalRows;
+        setParticipants(nextLocalRows);
+        lastLocalMutationAt.current = Date.now();
+        try {
+          localStorage.setItem(
+            STORAGE_KEYS.PARTICIPANTS,
+            JSON.stringify(nextLocalRows)
           );
-          const nextList: ProctorParticipantRow[] = exists
-            ? prev.map((row) =>
-                row.username.trim().toUpperCase() === cleanUser
-                  ? {
-                      ...row,
-                      loginState: 'Terkunci (Pelanggaran)',
-                      requestReset: true,
-                      violationReason: formattedReason,
-                      violationAt: timeStr,
-                      violationSchema: 3,
-                      violationTimestamp: nowTs,
-                      violationCount: nextViolationCount,
-                      violationPackageId: currentPkgId,
-                      draftAnswers: shouldWipeAnswers
-                        ? undefined
-                        : currentAnswersSnapshot,
-                      draftPackageId: shouldWipeAnswers
-                        ? undefined
-                        : currentPkgId,
-                      draftRemainingSeconds: shouldWipeAnswers
-                        ? undefined
-                        : currentRemainingSecs,
-                    }
-                  : row
-              )
-            : [
-                {
-                  id: `p_viol_${nowTs}`,
-                  selected: false,
-                  status: 'Active',
-                  kodeTes: 'SAS26SMADIP1',
-                  username: cleanUser,
-                  namaPeserta: participant.fullName,
-                  kelompok: '1',
-                  kelas: 'XII IPA',
-                  loginState: 'Terkunci (Pelanggaran)',
-                  requestReset: true,
-                  violationReason: formattedReason,
-                  violationAt: timeStr,
-                  violationSchema: 3,
-                  violationTimestamp: nowTs,
-                  violationCount: nextViolationCount,
-                  violationPackageId: currentPkgId,
-                  draftAnswers: shouldWipeAnswers
-                    ? undefined
-                    : currentAnswersSnapshot,
-                  draftPackageId: shouldWipeAnswers ? undefined : currentPkgId,
-                  draftRemainingSeconds: shouldWipeAnswers
-                    ? undefined
-                    : currentRemainingSecs,
-                },
-                ...prev,
-              ];
-          return nextList;
-        },
-        {
-          overrideToken: capturedViolationToken,
+        } catch {
+          // ignore
+        }
+
+        const waitRetryTrigger = (delayMs: number) =>
+          new Promise<void>((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(timerId);
+              window.removeEventListener('online', done);
+              document.removeEventListener('visibilitychange', onVis);
+              resolve();
+            };
+            const onVis = () => {
+              if (document.visibilityState === 'visible') done();
+            };
+            const timerId = window.setTimeout(done, delayMs);
+            window.addEventListener('online', done);
+            document.addEventListener('visibilitychange', onVis);
+          });
+
+        const dispatchViolationWithRetry = async () => {
+          const retryDelays = [1500, 4000, 8000, 15000];
+          let res = await reportViolationToServer(
+            {
+              username: cleanUser,
+              reason,
+              packageId: currentPkgId,
+              draftAnswers: currentAnswersSnapshot,
+              remainingSeconds: currentRemainingSecs,
+            },
+            { overrideToken: capturedViolationToken, keepalive: true }
+          );
+          if (res.ok || res.status === 401 || res.status === 403) {
+            return res;
+          }
+          for (const delayMs of retryDelays) {
+            await waitRetryTrigger(delayMs);
+            res = await reportViolationToServer(
+              {
+                username: cleanUser,
+                reason,
+                packageId: currentPkgId,
+                draftAnswers: currentAnswersSnapshot,
+                remainingSeconds: currentRemainingSecs,
+              },
+              { overrideToken: capturedViolationToken, keepalive: true }
+            );
+            if (res.ok || res.status === 401 || res.status === 403) {
+              return res;
+            }
+          }
+          return res;
+        };
+
+        pendingPushCount.current += 1;
+        dispatchViolationWithRetry()
+          .then((res) => {
+            if (!res.ok) return;
+            if (typeof res.updatedAt === 'number') {
+              latestUpdatedAtRef.current = Math.max(
+                latestUpdatedAtRef.current,
+                res.updatedAt
+              );
+            }
+            markSyncedSuccess(res.engine || 'vercel-kv');
+
+            if (res.answersWiped) {
+              setAnswers({});
+              answersRef.current = {};
+              examRemainingSecondsRef.current = undefined;
+              setExamInitialRemainingSeconds(undefined);
+              clearStudentDraftInLocal(cleanUser, currentPkgId);
+            } else if (typeof res.violationCount === 'number') {
+              const latestLocal = readStudentDraftFromLocal(
+                cleanUser,
+                currentPkgId
+              );
+              if (latestLocal) {
+                writeStudentDraftToLocal({
+                  ...latestLocal,
+                  violationCount: res.violationCount,
+                  violationUpdatedAt: res.violationTimestamp || Date.now(),
+                });
+              }
+            }
+
+            if (res.participant && typeof res.participant === 'object') {
+              const srvRow = res.participant as Partial<ProctorParticipantRow>;
+              const reconciled = sanitizeParticipantRows(
+                participantsRef.current.some(
+                  (r) => r.username.trim().toUpperCase() === cleanUser
+                )
+                  ? participantsRef.current.map((r) =>
+                      r.username.trim().toUpperCase() === cleanUser
+                        ? { ...r, ...srvRow }
+                        : r
+                    )
+                  : [srvRow as ProctorParticipantRow, ...participantsRef.current]
+              );
+              participantsRef.current = reconciled;
+              setParticipants(reconciled);
+              try {
+                localStorage.setItem(
+                  STORAGE_KEYS.PARTICIPANTS,
+                  JSON.stringify(reconciled)
+                );
+              } catch {
+                // ignore
+              }
+            }
+
+            setLastViolationInfo((prev) =>
+              prev && prev.username === cleanUser
+                ? {
+                    ...prev,
+                    reason: res.violationReason || prev.reason,
+                    timestamp: res.violationAt || prev.timestamp,
+                    violationCount:
+                      typeof res.violationCount === 'number'
+                        ? res.violationCount
+                        : prev.violationCount,
+                    answersWiped:
+                      typeof res.answersWiped === 'boolean'
+                        ? res.answersWiped
+                        : prev.answersWiped,
+                  }
+                : prev
+            );
+          })
+          .finally(() => {
+            pendingPushCount.current = Math.max(
+              0,
+              pendingPushCount.current - 1
+            );
+          });
+      } else {
+        handleUpdateParticipants(buildOptimisticViolationList, {
           keepalive: true,
           retryDelaysMs: [1500, 4000, 8000, 15000],
-        }
-      );
+        });
+      }
 
       // Clear active session token immediately so the login screen never retains an authenticated student session
       // (retry loop above holds its own scoped token snapshot solely for delivering this violation lock).
@@ -4959,7 +5122,9 @@ export default function App() {
     },
     [
       handleUpdateParticipants,
+      markSyncedSuccess,
       participant.fullName,
+      participant.kelas,
       participant.username,
       effectiveExamPackage?.id,
     ]
@@ -5380,13 +5545,14 @@ export default function App() {
       ruang?: string;
       status?: string;
     },
-    serverSchedules?: AdminScheduleItem[]
+    serverSchedules?: AdminScheduleItem[],
+    serverOwnRow?: Record<string, any>
   ) => {
     const cleanUser = String(serverAccount?.username || username)
       .trim()
       .toUpperCase();
     const shortUser = shortenStudentUsername(cleanUser);
-    const matchedRow = participantsRef.current.find(
+    const existingMatchedRow = participantsRef.current.find(
       (p) =>
         p.username.trim().toUpperCase() === cleanUser ||
         shortenStudentUsername(p.username) === shortUser ||
@@ -5400,40 +5566,71 @@ export default function App() {
 
     // Only enforce local row guards when serverAccount was not already authoritatively verified
     if (!serverVerifiedActive) {
-      if (!matchedRow) {
+      if (!existingMatchedRow) {
         return;
       }
-      if (!isParticipantStatusActive(matchedRow.status)) {
+      if (!isParticipantStatusActive(existingMatchedRow.status)) {
         return;
       }
-      if (isParticipantLockedByViolation(matchedRow)) {
+      if (isParticipantLockedByViolation(existingMatchedRow)) {
         return;
       }
     }
 
     const resolvedUsername =
-      String(serverAccount?.username || matchedRow?.username || cleanUser)
+      String(
+        serverOwnRow?.username ||
+          serverAccount?.username ||
+          existingMatchedRow?.username ||
+          cleanUser
+      )
         .trim()
         .toUpperCase();
-    const resolvedFullName =
-      String(serverAccount?.namaPeserta || matchedRow?.namaPeserta || cleanUser).trim();
+    const resolvedFullName = String(
+      serverOwnRow?.namaPeserta ||
+        serverAccount?.namaPeserta ||
+        existingMatchedRow?.namaPeserta ||
+        cleanUser
+    ).trim();
     const resolvedKelas =
-      normalizeKelasCode(serverAccount?.kelas || matchedRow?.kelas) || 'X';
+      normalizeKelasCode(
+        serverOwnRow?.kelas || serverAccount?.kelas || existingMatchedRow?.kelas
+      ) || 'X';
 
-    // If local cache still showed Non Active while server just verified Active, sync local state immediately
-    if (
+    // Reconcile server-authoritative student row directly into local state without pushing back
+    let nextLocalParticipants = participantsRef.current;
+    if (serverOwnRow && typeof serverOwnRow === 'object') {
+      const mergedOwnList = mergeParticipantLists(
+        [serverOwnRow as ProctorParticipantRow],
+        nextLocalParticipants,
+        undefined,
+        { serverAuthoritativeStatus: true }
+      );
+      nextLocalParticipants = mergedOwnList;
+      participantsRef.current = mergedOwnList;
+      syncLocalDraftViolationResetForRows(mergedOwnList);
+      setParticipants(mergedOwnList);
+    } else if (
       serverVerifiedActive &&
-      matchedRow &&
-      !isParticipantStatusActive(matchedRow.status)
+      existingMatchedRow &&
+      !isParticipantStatusActive(existingMatchedRow.status)
     ) {
-      const updatedLocal = participantsRef.current.map((r) =>
+      const updatedLocal = nextLocalParticipants.map((r) =>
         r.username.trim().toUpperCase() === resolvedUsername
           ? { ...r, status: 'Active' as const }
           : r
       );
+      nextLocalParticipants = updatedLocal;
       participantsRef.current = updatedLocal;
       setParticipants(updatedLocal);
     }
+
+    const matchedRow =
+      nextLocalParticipants.find(
+        (p) =>
+          p.username.trim().toUpperCase() === resolvedUsername ||
+          shortenStudentUsername(p.username) === shortUser
+      ) || existingMatchedRow;
 
     // If this student has an unsent offline exam submission queued on this browser,
     // immediately flush it with their freshly authenticated Bearer session token and show the result screen!
@@ -5600,44 +5797,44 @@ export default function App() {
 
     requestCbtFullscreen();
 
-    // Update or register participant in shared Vercel Storage (without locking or marking exam running yet)
-    handleUpdateParticipants((prev) => {
-      const exists = prev.some(
+    // Keep local participant cache in sync on login without dispatching a competing participantPatch
+    const localLoginUpdated = sanitizeParticipantRows(
+      participantsRef.current.some(
         (row) => row.username.trim().toUpperCase() === resolvedUsername
+      )
+        ? participantsRef.current
+        : [
+            {
+              id: String(serverOwnRow?.id || `p_${Date.now()}`),
+              selected: false,
+              status: 'Active',
+              kodeTes: String(serverOwnRow?.kodeTes || 'SAS26SMADIP1'),
+              username: resolvedUsername,
+              namaPeserta: resolvedFullName,
+              kelompok: String(serverOwnRow?.kelompok || '1'),
+              kelas: resolvedKelas,
+              ...(serverOwnRow?.ruang ? { ruang: String(serverOwnRow.ruang) } : {}),
+              loginState:
+                (serverOwnRow?.loginState as ProctorParticipantRow['loginState']) ||
+                'Belum Login',
+              requestReset: Boolean(serverOwnRow?.requestReset),
+            },
+            ...participantsRef.current,
+          ]
+    );
+    participantsRef.current = localLoginUpdated;
+    setParticipants(localLoginUpdated);
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.PARTICIPANTS,
+        JSON.stringify(localLoginUpdated)
       );
-      if (exists) {
-        return prev.map((row) =>
-          row.username.trim().toUpperCase() === resolvedUsername
-            ? {
-                ...row,
-                requestReset: false,
-                violationReason: undefined,
-                violationAt: undefined,
-                violationSchema: undefined,
-                violationTimestamp: undefined,
-              }
-            : row
-        );
-      }
-      return [
-        {
-          id: `p_${Date.now()}`,
-          selected: false,
-          status: 'Active',
-          kodeTes: 'SAS26SMADIP1',
-          username: resolvedUsername,
-          namaPeserta: resolvedFullName,
-          kelompok: '1',
-          kelas: resolvedKelas,
-          loginState: 'Belum Login',
-          requestReset: false,
-        },
-        ...prev,
-      ];
-    });
+    } catch {
+      // ignore
+    }
 
     const scheduledPkg = firstUncompletedSchedule
-      ? resolvePackageForSchedule(firstUncompletedSchedule, packages)
+      ? resolvePackageForSchedule(firstUncompletedSchedule, packagesRef.current)
       : undefined;
 
     setLastViolationInfo(null);
@@ -5816,29 +6013,51 @@ export default function App() {
     examRemainingSecondsRef.current = restoredRemainingSecs;
     setTimeUsedSeconds(0);
 
-    handleUpdateParticipants((prev) =>
-      prev.map((row) =>
-        row.username.trim().toUpperCase() === cleanUser
-          ? {
-              ...row,
-              loginState: 'Sedang Mengerjakan',
-              requestReset: false,
-              violationReason: undefined,
-              violationAt: undefined,
-              violationSchema: undefined,
-              violationTimestamp: undefined,
-              violationCount: effectiveViolationCount,
-              violationPackageId:
-                effectiveViolationCount > 0 ? currentPkgId : undefined,
-              loginUpdatedAt: Date.now(),
-              draftPackageId: currentPkgId,
-              draftAnswers: restoredAnswers,
-              draftRemainingSeconds: restoredRemainingSecs,
-              draftUpdatedAt: Date.now(),
-            }
-          : row
-      )
-    );
+    const applyStartedLocalState = (
+      prev: ProctorParticipantRow[]
+    ): ProctorParticipantRow[] =>
+      sanitizeParticipantRows(
+        prev.map((row) =>
+          row.username.trim().toUpperCase() === cleanUser
+            ? {
+                ...row,
+                loginState: 'Sedang Mengerjakan',
+                requestReset: false,
+                violationReason: undefined,
+                violationAt: undefined,
+                violationSchema: undefined,
+                violationTimestamp: undefined,
+                violationCount: effectiveViolationCount,
+                violationPackageId:
+                  effectiveViolationCount > 0 ? currentPkgId : undefined,
+                loginUpdatedAt: Date.now(),
+                draftPackageId: currentPkgId,
+                draftAnswers: restoredAnswers,
+                draftRemainingSeconds: restoredRemainingSecs,
+                draftUpdatedAt: Date.now(),
+              }
+            : row
+        )
+      );
+
+    if (hasAuthSessionToken()) {
+      // Update local state immediately without firing a competing participantPatch write
+      const startedRows = applyStartedLocalState(participantsRef.current);
+      participantsRef.current = startedRows;
+      setParticipants(startedRows);
+      lastLocalMutationAt.current = Date.now();
+      try {
+        localStorage.setItem(
+          STORAGE_KEYS.PARTICIPANTS,
+          JSON.stringify(startedRows)
+        );
+      } catch {
+        // ignore
+      }
+    } else {
+      handleUpdateParticipants(applyStartedLocalState);
+    }
+
     setLockedRunningPackage(pkgAtStart);
     setStage('exam_running');
 
@@ -5872,17 +6091,17 @@ export default function App() {
                   : startRes.remainingSeconds;
               examRemainingSecondsRef.current = clamped;
             }
-            setParticipants((prev) =>
-              prev.map((r) =>
-                r.username.trim().toUpperCase() === cleanUser
-                  ? {
-                      ...r,
-                      examStartedAt: startRes.examStartedAt,
-                      examDeadlineAt: startRes.examDeadlineAt,
-                    }
-                  : r
-              )
+            const nextRows = participantsRef.current.map((r) =>
+              r.username.trim().toUpperCase() === cleanUser
+                ? {
+                    ...r,
+                    examStartedAt: startRes.examStartedAt,
+                    examDeadlineAt: startRes.examDeadlineAt,
+                  }
+                : r
             );
+            participantsRef.current = nextRows;
+            setParticipants(nextRows);
           }
         })
         .catch(() => {});
@@ -6929,7 +7148,9 @@ export default function App() {
           onRefreshToken={handleRefreshToken}
           onSyncRemoteData={({
             packages: remotePkgs,
+            verifiedPackage,
             schedules: remoteSchs,
+            ownRow,
             activeToken: remoteTok,
             tokenUpdatedAt: remoteTokenTs,
           }) => {
@@ -6942,6 +7163,20 @@ export default function App() {
               packagesRef.current = merged;
               setPackages(merged);
             }
+            if (verifiedPackage && typeof verifiedPackage === 'object') {
+              const cleanedVerified = filterOutSimulasiTka([verifiedPackage])[0];
+              if (cleanedVerified) {
+                const baseList = packagesRef.current.filter(
+                  (p) => p && p.id !== cleanedVerified.id
+                );
+                const mergedVerified = mergePackagesPreservingQuestions(
+                  [cleanedVerified, ...baseList],
+                  packagesRef.current
+                );
+                packagesRef.current = mergedVerified;
+                setPackages(mergedVerified);
+              }
+            }
             if (Array.isArray(remoteSchs)) {
               const authoritativeSchs = sanitizeClientSchedules(
                 remoteSchs.filter((s) => Boolean(s && typeof s === 'object')),
@@ -6950,6 +7185,17 @@ export default function App() {
               );
               schedulesRef.current = authoritativeSchs;
               setSchedules(authoritativeSchs);
+            }
+            if (ownRow && typeof ownRow === 'object') {
+              const mergedOwn = mergeParticipantLists(
+                [ownRow as ProctorParticipantRow],
+                participantsRef.current,
+                undefined,
+                { serverAuthoritativeStatus: true }
+              );
+              participantsRef.current = mergedOwn;
+              syncLocalDraftViolationResetForRows(mergedOwn);
+              setParticipants(mergedOwn);
             }
             if (typeof remoteTok === 'string' && remoteTok) {
               activeTokenRef.current = remoteTok;

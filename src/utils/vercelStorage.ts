@@ -76,6 +76,7 @@ export interface AuthLoginResponse {
   serverTime?: number;
   completedSubjects?: string[];
   schedules?: AdminScheduleItem[];
+  ownRow?: Record<string, any>;
   account?: Record<string, any>;
 }
 
@@ -93,7 +94,27 @@ export interface VerifyExamEntryResponse {
     | 'unauthorized'
     | 'session_replaced';
   schedule?: AdminScheduleItem;
+  schedules?: AdminScheduleItem[];
+  ownRow?: Record<string, any>;
+  examPackage?: ExamPackage;
   participantStatus?: 'Active' | 'Non Active';
+}
+
+export interface ReportViolationResponse {
+  ok: boolean;
+  engine?: 'vercel-kv' | 'vercel-serverless' | 'local';
+  networkError?: boolean;
+  status?: number;
+  reason?: string;
+  serverTime?: number;
+  updatedAt?: number;
+  violationCount?: number;
+  violationReason?: string;
+  violationAt?: string;
+  violationTimestamp?: number;
+  answersWiped?: boolean;
+  participant?: Record<string, any>;
+  error?: string;
 }
 
 export interface StartExamServerResponse {
@@ -243,11 +264,13 @@ let cooldownUntilMs = 0;
 let consecutiveThrottleCount = 0;
 
 function markThrottleBackoff(status: number): void {
-  if (status === 403 || status === 429 || status === 503) {
+  // Never trigger cooldown backoff on 403 because /api/storage uses 403 for domain rejections
+  // (e.g. non_active, locked, invalid_token, completed); only back off on 429 or 503.
+  if (status === 429 || status === 503) {
     consecutiveThrottleCount = Math.min(consecutiveThrottleCount + 1, 4);
-    const baseMs = 30_000 * Math.pow(2, consecutiveThrottleCount - 1);
-    const jitterMs = Math.floor(Math.random() * 10_000);
-    cooldownUntilMs = Date.now() + Math.min(240_000, baseMs) + jitterMs;
+    const baseMs = 15_000 * Math.pow(2, consecutiveThrottleCount - 1);
+    const jitterMs = Math.floor(Math.random() * 5_000);
+    cooldownUntilMs = Date.now() + Math.min(120_000, baseMs) + jitterMs;
   }
 }
 
@@ -263,49 +286,64 @@ export function isCloudSyncCoolingDown(): boolean {
 export async function authenticateWithServer(
   req: AuthLoginRequest
 ): Promise<AuthLoginResponse> {
-  try {
-    const res = await fetchWithTimeout(
-      '/api/storage',
-      {
-        method: 'POST',
-        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          action: 'auth_login',
-          role: req.role,
-          username: req.username,
-          password: req.password,
-          encryptionCode: req.encryptionCode,
-          schemaVersion: 3,
-        }),
-      },
-      12_000
-    );
-    const json = (await res.json().catch(() => ({}))) as AuthLoginResponse;
-    syncServerClock(json.serverTime);
-    if (res.ok && json.ok && json.token) {
-      setAuthSessionToken(json.token, json.role || req.role);
-      clearThrottleBackoff();
-      return json;
+  const attemptLogin = async (): Promise<AuthLoginResponse> => {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/storage',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            action: 'auth_login',
+            role: req.role,
+            username: req.username,
+            password: req.password,
+            encryptionCode: req.encryptionCode,
+            schemaVersion: 3,
+          }),
+        },
+        12_000
+      );
+      const json = (await res.json().catch(() => ({}))) as AuthLoginResponse;
+      syncServerClock(json.serverTime);
+      if (res.ok && json.ok && json.token) {
+        setAuthSessionToken(json.token, json.role || req.role);
+        clearThrottleBackoff();
+        return json;
+      }
+      return {
+        ok: false,
+        status: res.status,
+        serverEmpty: Boolean(json.serverEmpty),
+        error: json.error,
+        reason: json.reason,
+        completedSubjects: Array.isArray(json.completedSubjects)
+          ? json.completedSubjects
+          : undefined,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        networkError: true,
+        ...(isAbortTimeoutError(err)
+          ? {
+              error:
+                'Koneksi ke server melebihi batas waktu (timeout). Silakan coba lagi.',
+            }
+          : {}),
+      };
     }
-    return {
-      ok: false,
-      status: res.status,
-      serverEmpty: Boolean(json.serverEmpty),
-      error: json.error,
-      reason: json.reason,
-      completedSubjects: Array.isArray(json.completedSubjects)
-        ? json.completedSubjects
-        : undefined,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      networkError: true,
-      ...(isAbortTimeoutError(err)
-        ? { error: 'Koneksi ke server melebihi batas waktu (timeout). Silakan coba lagi.' }
-        : {}),
-    };
+  };
+
+  const firstAttempt = await attemptLogin();
+  if (
+    !firstAttempt.ok &&
+    (firstAttempt.status === 503 || firstAttempt.networkError)
+  ) {
+    await new Promise((resolve) => window.setTimeout(resolve, 450));
+    return attemptLogin();
   }
+  return firstAttempt;
 }
 
 export async function verifyExamEntryWithServer(params: {
@@ -398,6 +436,71 @@ export async function startExamOnServer(params: {
   }
 }
 
+export async function reportViolationToServer(
+  params: {
+    username: string;
+    reason: string;
+    packageId?: string;
+    draftAnswers?: Record<string, StudentAnswer>;
+    remainingSeconds?: number;
+  },
+  options?: {
+    overrideToken?: string | null;
+    keepalive?: boolean;
+  }
+): Promise<ReportViolationResponse> {
+  try {
+    const serializedBody = JSON.stringify({
+      action: 'report_violation',
+      username: params.username,
+      reason: params.reason,
+      packageId: params.packageId,
+      ...(params.draftAnswers ? { draftAnswers: params.draftAnswers } : {}),
+      ...(typeof params.remainingSeconds === 'number'
+        ? { remainingSeconds: params.remainingSeconds }
+        : {}),
+      schemaVersion: 3,
+    });
+    const useKeepalive =
+      Boolean(options?.keepalive) && serializedBody.length < 55_000;
+    const res = await fetchWithTimeout(
+      '/api/storage',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(
+          { 'Content-Type': 'application/json' },
+          options?.overrideToken
+        ),
+        body: serializedBody,
+        ...(useKeepalive ? { keepalive: true } : {}),
+      },
+      10_000
+    );
+    const json = (await res.json().catch(() => ({}))) as ReportViolationResponse;
+    syncServerClock(json.serverTime);
+    if (res.ok && json.ok) {
+      return json;
+    }
+    notifyIfSessionReplaced(
+      res.status,
+      json.reason,
+      json.error,
+      options?.overrideToken
+    );
+    return {
+      ok: false,
+      status: res.status,
+      reason: json.reason,
+      error: json.error,
+    };
+  } catch {
+    return {
+      ok: false,
+      networkError: true,
+    };
+  }
+}
+
 export async function submitExamToServer(params: {
   packageId: string;
   packageTitle: string;
@@ -425,7 +528,7 @@ export async function submitExamToServer(params: {
       },
       15_000
     );
-    if (res.status === 429 || res.status === 403) {
+    if (res.status === 429 || res.status === 503) {
       markThrottleBackoff(res.status);
     }
     const json = (await res.json().catch(() => ({}))) as SubmitExamServerResponse;
@@ -510,7 +613,7 @@ export async function fetchVercelStorage(options?: {
       12_000
     );
     if (!res.ok) {
-      if (res.status === 403 || res.status === 429 || res.status === 503) {
+      if (res.status === 429 || res.status === 503) {
         markThrottleBackoff(res.status);
         return {
           ok: false,
@@ -582,7 +685,7 @@ export async function saveVercelStorage(
           data: null,
         };
       }
-      if (res.status === 403 || res.status === 429 || res.status === 503) {
+      if (res.status === 429 || res.status === 503) {
         markThrottleBackoff(res.status);
         return {
           ok: false,
