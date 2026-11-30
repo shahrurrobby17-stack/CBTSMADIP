@@ -1,10 +1,16 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
+  Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
+  Lock,
   Power,
+  ShieldCheck,
+  Smartphone,
   X,
 } from 'lucide-react';
 import {
@@ -15,6 +21,11 @@ import {
 import { AdminScheduleItem, ExamResultSummary } from '../types/cbt';
 import { authenticateWithServer } from '../utils/vercelStorage';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import {
+  copyTextToClipboard,
+  detectMobileExamEnvironment,
+  getSafeExamBrowserUrl,
+} from '../utils/mobileExamLock';
 
 export interface ViolationAlertInfo {
   username: string;
@@ -61,6 +72,8 @@ interface LoginViewProps {
   onExitApp?: () => void;
   sessionNotice?: string | null;
   onClearSessionNotice?: () => void;
+  examBrowserUserAgent?: string;
+  examBrowserDownloadUrl?: string;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
@@ -75,6 +88,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onExitApp,
   sessionNotice,
   onClearSessionNotice,
+  examBrowserUserAgent,
+  examBrowserDownloadUrl,
 }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -88,10 +103,15 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   }, [sessionNotice]);
   const [showMobileInstallModal, setShowMobileInstallModal] = useState(false);
+  const [showPinningGuideModal, setShowPinningGuideModal] = useState(false);
+  const [copiedCbtUrl, setCopiedCbtUrl] = useState(false);
   const { isInstallable, isInstalled, install } = usePWAInstall();
-  const isAndroidWebView =
-    typeof navigator !== 'undefined' &&
-    /; wv\)/i.test(navigator.userAgent || '');
+  const mobileEnv = React.useMemo(
+    () => detectMobileExamEnvironment(examBrowserUserAgent),
+    [examBrowserUserAgent]
+  );
+  const isAndroidWebView = mobileEnv.isAndroidWebView;
+  const resolvedExamBrowserUrl = getSafeExamBrowserUrl(examBrowserDownloadUrl);
 
   const usernameInputRef = useRef<HTMLInputElement>(null);
   const passwordInputRef = useRef<HTMLInputElement>(null);
@@ -559,31 +579,49 @@ export const LoginView: React.FC<LoginViewProps> = ({
         </form>
       </div>
 
-      {/* Tombol Pasang Aplikasi (Layar Penuh) & Keluar CBT Mobile */}
-      {(!isInstalled && !isAndroidWebView) || onExitApp ? (
-        <div className="md:hidden mt-4 w-full max-w-[425px] flex flex-col gap-2">
-          {!isInstalled && !isAndroidWebView && (
-            <button
-              type="button"
-              onClick={handleMobileInstallClick}
-              className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-            >
-              <Download className="w-4 h-4 text-emerald-100" />
-              <span>Pasang Aplikasi CBT (Layar Penuh)</span>
-            </button>
-          )}
-          {onExitApp && (
-            <button
-              type="button"
-              onClick={onExitApp}
-              className="w-full py-2.5 px-4 rounded-xl bg-rose-600/90 hover:bg-rose-700 active:scale-[0.99] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-            >
-              <Power className="w-4 h-4 text-rose-200" />
-              <span>Keluar CBT</span>
-            </button>
-          )}
-        </div>
-      ) : null}
+      {/* Status ExamBrowser / Tombol Kunci Layar HP (Screen Pinning & ExamBrowser) & Pasang Aplikasi */}
+      <div className="md:hidden mt-4 w-full max-w-[425px] flex flex-col gap-2">
+        {mobileEnv.isExamBrowserApp ? (
+          <div className="w-full py-2 px-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold flex items-center justify-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>Mode ExamBrowser Aktif (Kunci Layar HP Terdeteksi)</span>
+          </div>
+        ) : (
+          <button
+            type="button"
+            data-skip-fullscreen="true"
+            onClick={() => setShowPinningGuideModal(true)}
+            className="w-full py-2.5 px-4 rounded-xl bg-[#001a6e] hover:bg-[#001454] active:scale-[0.99] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+          >
+            <Lock className="w-4 h-4 text-sky-200 shrink-0" />
+            <span>Kunci Layar HP (Sematkan Aplikasi / ExamBrowser)</span>
+          </button>
+        )}
+
+        {!isInstalled && !mobileEnv.isExamBrowserApp && (
+          <button
+            type="button"
+            data-skip-fullscreen="true"
+            onClick={handleMobileInstallClick}
+            className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+          >
+            <Download className="w-4 h-4 text-emerald-100" />
+            <span>Pasang Aplikasi CBT (Layar Penuh)</span>
+          </button>
+        )}
+
+        {onExitApp && (
+          <button
+            type="button"
+            data-skip-fullscreen="true"
+            onClick={onExitApp}
+            className="w-full py-2.5 px-4 rounded-xl bg-rose-600/90 hover:bg-rose-700 active:scale-[0.99] text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+          >
+            <Power className="w-4 h-4 text-rose-200" />
+            <span>Keluar CBT</span>
+          </button>
+        )}
+      </div>
 
       {/* Copyright Footer */}
       <div className="mt-4 flex flex-wrap items-center justify-center text-xs text-slate-500 font-medium text-center">
@@ -643,6 +681,152 @@ export const LoginView: React.FC<LoginViewProps> = ({
               className="w-full py-2 rounded-lg bg-[#0066ff] hover:bg-[#0052cc] text-white text-xs font-semibold cursor-pointer"
             >
               Mengerti
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Panduan Sematkan Aplikasi (Screen Pinning) & ExamBrowser */}
+      {showPinningGuideModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-3.5 text-slate-800 my-auto animate-cbt-slide-up">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-blue-50 text-[#001a6e] flex items-center justify-center shrink-0">
+                  <Smartphone className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Kunci Layar Fisik HP untuk Ujian
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Mengunci tombol Home, Kembali &amp; Status Bar dari sistem HP
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-skip-fullscreen="true"
+                onClick={() => setShowPinningGuideModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+                aria-label="Tutup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-xs text-slate-600 leading-relaxed max-h-[65vh] overflow-y-auto pr-0.5">
+              {/* Opsi 1: Screen Pinning */}
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#001a6e]" />
+                  <span>Opsi 1: Sematkan Aplikasi (Screen Pinning — Tanpa Install)</span>
+                </div>
+                {mobileEnv.isIOS ? (
+                  <ol className="list-decimal pl-4 space-y-1 text-[11.5px]">
+                    <li>
+                      Buka <strong>Pengaturan iPhone/iPad</strong> →{' '}
+                      <strong>Aksesibilitas</strong> → aktifkan{' '}
+                      <strong>Akses Terpandu (Guided Access)</strong>.
+                    </li>
+                    <li>
+                      Kembali ke halaman CBT ini, lalu tekan tombol{' '}
+                      <strong>Samping / Home 3 kali cepat</strong> → ketuk{' '}
+                      <strong>Mulai</strong>.
+                    </li>
+                    <li>
+                      Setelah selesai ujian &amp; tekan <strong>Logout</strong>, tekan tombol Samping 3 kali lagi untuk melepas kunci.
+                    </li>
+                  </ol>
+                ) : (
+                  <ol className="list-decimal pl-4 space-y-1 text-[11.5px]">
+                    <li>
+                      Buka <strong>Pengaturan HP</strong> → cari menu{' '}
+                      <strong>Sematkan Aplikasi</strong> (<em>App Pinning / Screen Pinning</em>) lalu <strong>Aktifkan</strong>.
+                    </li>
+                    <li>
+                      Tekan tombol <strong>Recent Apps (kotak / garis tiga)</strong> → ketuk{' '}
+                      <strong>ikon aplikasi CBT/Chrome di bagian atas</strong> → pilih{' '}
+                      <strong>Sematkan / Pin</strong>.
+                    </li>
+                    <li>
+                      Tombol <strong>Home, Kembali, dan Status Bar</strong> kini terkunci penuh oleh Android. Untuk melepas setelah Logout, tahan tombol <strong>Kembali + Recent Apps</strong>.
+                    </li>
+                  </ol>
+                )}
+              </div>
+
+              {/* Opsi 2: ExamBrowser */}
+              <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 space-y-2">
+                <div className="font-bold text-blue-950 flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-blue-700" />
+                  <span>Opsi 2: Aplikasi ExamBrowser (Rekomendasi Kunci Total)</span>
+                </div>
+                <p className="text-[11.5px] text-blue-900">
+                  Buka aplikasi <strong>ExamBrowser</strong> di HP lalu tempelkan URL CBT di bawah ini agar ujian otomatis berjalan dalam mode kunci penuh.
+                </p>
+                <div className="bg-white border border-blue-200 rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-slate-700 break-all">
+                  {typeof window !== 'undefined' ? window.location.origin : ''}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-skip-fullscreen="true"
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(
+                        typeof window !== 'undefined'
+                          ? window.location.origin
+                          : ''
+                      );
+                      if (ok) {
+                        setCopiedCbtUrl(true);
+                        window.setTimeout(() => setCopiedCbtUrl(false), 2200);
+                      }
+                    }}
+                    className="flex-1 py-2 px-3 rounded-lg bg-[#001a6e] hover:bg-[#001454] text-white text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedCbtUrl ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-300" />
+                        <span>URL Tersalin</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Salin URL CBT</span>
+                      </>
+                    )}
+                  </button>
+                  <a
+                    href={resolvedExamBrowserUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-skip-fullscreen="true"
+                    className="flex-1 py-2 px-3 rounded-lg bg-white hover:bg-blue-50 border border-blue-300 text-blue-900 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Unduh ExamBrowser</span>
+                  </a>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px]">
+                <strong>Wajib Diperhatikan:</strong> Aktifkan juga mode{' '}
+                <strong>Jangan Ganggu (Do Not Disturb)</strong> agar notifikasi WA/telepon tidak muncul saat mengerjakan soal.
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-skip-fullscreen="true"
+              onClick={() => setShowPinningGuideModal(false)}
+              className="w-full py-2 rounded-lg bg-[#0066ff] hover:bg-[#0052cc] text-white text-xs font-semibold cursor-pointer"
+            >
+              Saya Mengerti
             </button>
           </div>
         </div>

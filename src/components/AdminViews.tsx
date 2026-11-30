@@ -45,7 +45,10 @@ import {
   X,
   Check,
   Image as ImageIcon,
+  Copy,
+  Smartphone,
 } from 'lucide-react';
+import { copyTextToClipboard } from '../utils/mobileExamLock';
 import * as XLSX from 'xlsx';
 import { TutWuriLogo } from './PusmendikHeader';
 import { QuestionImageGallery } from './QuestionImageGallery';
@@ -1275,6 +1278,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     acakOpsi: true,
     wajibFullscreen: true,
     kunciKeluarSistem: true,
+    wajibExamBrowser: false,
+    examBrowserUserAgent: '',
+    examBrowserDownloadUrl: '',
+    wajibPanduanScreenPinning: true,
     tampilkanNilaiPeserta: false,
     tokenIntervalMenit: 10,
     pesanPelanggaran:
@@ -1423,8 +1430,23 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       mapelList: normalizedMapelList,
       deletedMapelCodes: Array.from(deletedCodesSet),
       deletedMapelNames: Array.from(deletedNamesSet),
+      wajibExamBrowser: Boolean(parsed.wajibExamBrowser),
+      examBrowserUserAgent:
+        typeof parsed.examBrowserUserAgent === 'string'
+          ? parsed.examBrowserUserAgent
+          : base.examBrowserUserAgent || '',
+      examBrowserDownloadUrl:
+        typeof parsed.examBrowserDownloadUrl === 'string'
+          ? parsed.examBrowserDownloadUrl
+          : base.examBrowserDownloadUrl || '',
+      wajibPanduanScreenPinning:
+        typeof parsed.wajibPanduanScreenPinning === 'boolean'
+          ? parsed.wajibPanduanScreenPinning
+          : base.wajibPanduanScreenPinning !== false,
     };
   };
+
+  const [copiedExamBrowserUrl, setCopiedExamBrowserUrl] = useState(false);
 
   const [appConfig, setAppConfig] = useState<typeof defaultAdminConfig>(() => {
     try {
@@ -2204,11 +2226,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       : defaultMapelList;
     let toggledItem: any = null;
     let nextStatus = 'Aktif';
+    const statusChangedAt = Date.now();
     const updatedList = currentList.map((m: any) => {
       if (m.kode === kodeToToggle) {
         toggledItem = m;
         nextStatus = m.status === 'Aktif' ? 'Non Aktif' : 'Aktif';
-        return { ...m, status: nextStatus };
+        return { ...m, status: nextStatus, statusUpdatedAt: statusChangedAt };
       }
       return m;
     });
@@ -4436,10 +4459,42 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     const target = schedules.find((s) => s.id === id);
     if (!target) return;
     const nextState = !target.isActive;
+    const nowTs = Date.now();
     if (nextState) {
       ensureBankSoalForSchedules([target]);
+      // Jika mapel terkait sebelumnya berstatus "Non Aktif" di Pengaturan, ikut aktifkan agar tidak menonaktifkan jadwal kembali
+      if (Array.isArray(appConfig.mapelList) && appConfig.mapelList.length > 0) {
+        const cleanSchTitle = String(target.mapel || '')
+          .replace(/^Simulasi TKA\s*-\s*/i, '')
+          .trim()
+          .toLowerCase();
+        let mapelCfgChanged = false;
+        const nextMapelList = appConfig.mapelList.map((m: any) => {
+          const mNama = String(m?.nama || '')
+            .replace(/^Simulasi TKA\s*-\s*/i, '')
+            .trim()
+            .toLowerCase();
+          const mClass = getTargetClassFromMapel(m);
+          if (
+            mNama === cleanSchTitle &&
+            String(m?.status || '').trim().toLowerCase() === 'non aktif' &&
+            (!mClass ||
+              doesKelasMatch(mClass, target.kelas) ||
+              doesKelasMatch(target.kelas, mClass))
+          ) {
+            mapelCfgChanged = true;
+            return { ...m, status: 'Aktif', statusUpdatedAt: nowTs };
+          }
+          return m;
+        });
+        if (mapelCfgChanged) {
+          persistAdminConfig(
+            { ...appConfig, mapelList: nextMapelList },
+            { syncCloud: true }
+          );
+        }
+      }
     }
-    const nowTs = Date.now();
     const nextList = schedules.map((s) =>
       s.id === id ? { ...s, isActive: nextState, updatedAt: nowTs } : s
     );
@@ -6471,7 +6526,19 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                 ) : (
                                   <div className="space-y-1">
                                     <div className="flex items-center gap-2 flex-wrap">
-                                      <span>{p.loginState}</span>
+                                      <span
+                                        className={
+                                          p.loginState === 'Sedang Mengerjakan'
+                                            ? 'inline-flex items-center px-2.5 py-0.5 rounded bg-blue-100 text-blue-700 border border-blue-200 font-bold text-[11px]'
+                                            : p.loginState === 'Sedang Login'
+                                            ? 'inline-flex items-center px-2.5 py-0.5 rounded bg-sky-100 text-sky-700 border border-sky-200 font-bold text-[11px]'
+                                            : p.loginState === 'Selesai'
+                                            ? 'inline-flex items-center px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-700 border border-emerald-200 font-bold text-[11px]'
+                                            : 'text-slate-600'
+                                        }
+                                      >
+                                        {p.loginState}
+                                      </span>
                                       {typeof p.violationCount === 'number' &&
                                         p.violationCount > 0 && (
                                           <span
@@ -6733,6 +6800,27 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         onClick={() => {
                           ensureBankSoalForSchedules(safeSchedules);
                           const nowTs = Date.now();
+                          if (
+                            Array.isArray(appConfig.mapelList) &&
+                            appConfig.mapelList.some(
+                              (m: any) =>
+                                String(m?.status || '').trim().toLowerCase() ===
+                                'non aktif'
+                            )
+                          ) {
+                            persistAdminConfig(
+                              {
+                                ...appConfig,
+                                mapelList: appConfig.mapelList.map((m: any) =>
+                                  String(m?.status || '').trim().toLowerCase() ===
+                                  'non aktif'
+                                    ? { ...m, status: 'Aktif', statusUpdatedAt: nowTs }
+                                    : m
+                                ),
+                              },
+                              { syncCloud: true }
+                            );
+                          }
                           onUpdateSchedules(
                             safeSchedules.map((s) => ({
                               ...s,
@@ -9651,6 +9739,142 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         }
                         className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-800 focus:ring-2 focus:ring-[#0095ff] outline-none"
                       />
+                    </div>
+
+                    {/* Pengaturan Khusus HP: Screen Pinning (Sematkan Aplikasi) & ExamBrowser */}
+                    <div className="pt-3 border-t border-slate-200/80 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
+                        <Smartphone className="w-4 h-4 text-[#001a6e]" />
+                        <span>Kunci Layar Fisik HP: Sematkan Aplikasi (Screen Pinning) &amp; ExamBrowser</span>
+                      </div>
+
+                      <label className="flex items-center gap-3 p-3 bg-white border border-slate-200 rounded-lg cursor-pointer hover:bg-slate-50">
+                        <input
+                          type="checkbox"
+                          checked={appConfig.wajibPanduanScreenPinning !== false}
+                          onChange={(e) =>
+                            setAppConfig({
+                              ...appConfig,
+                              wajibPanduanScreenPinning: e.target.checked,
+                            })
+                          }
+                          className="w-4 h-4 text-[#001a6e] rounded border-slate-300 focus:ring-[#0095ff]"
+                        />
+                        <div>
+                          <span className="font-semibold text-slate-800 block">
+                            Wajib Konfirmasi Sematkan Aplikasi (Screen Pinning / Guided Access) di HP
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            Menampilkan panduan &amp; centang wajib Sematkan Aplikasi di HP sebelum siswa menekan tombol Mulai Ujian (otomatis dilewati jika siswa sudah memakai ExamBrowser).
+                          </span>
+                        </div>
+                      </label>
+
+                      <label className="flex items-center gap-3 p-3 bg-white border border-slate-200 rounded-lg cursor-pointer hover:bg-slate-50">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(appConfig.wajibExamBrowser)}
+                          onChange={(e) =>
+                            setAppConfig({
+                              ...appConfig,
+                              wajibExamBrowser: e.target.checked,
+                            })
+                          }
+                          className="w-4 h-4 text-[#001a6e] rounded border-slate-300 focus:ring-[#0095ff]"
+                        />
+                        <div>
+                          <span className="font-semibold text-slate-800 block">
+                            Wajib Buka via Aplikasi ExamBrowser (Blokir Browser Biasa di HP)
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            Jika aktif, siswa yang membuka CBT dari Chrome/Safari biasa di HP akan diblokir dan diminta membuka URL CBT melalui aplikasi ExamBrowser agar tombol Home, Kembali, dan Status Bar terkunci penuh oleh OS.
+                          </span>
+                        </div>
+                      </label>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Kata Kunci User-Agent ExamBrowser (Opsional)
+                          </label>
+                          <input
+                            type="text"
+                            value={appConfig.examBrowserUserAgent || ''}
+                            onChange={(e) =>
+                              setAppConfig({
+                                ...appConfig,
+                                examBrowserUserAgent: e.target.value,
+                              })
+                            }
+                            placeholder="Kosongkan = terima semua ExamBrowser / WebView"
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-800 focus:ring-2 focus:ring-[#0095ff] outline-none"
+                          />
+                          <span className="text-[10px] text-slate-500 mt-1 block">
+                            Pisahkan dengan koma jika memakai ExamBrowser khusus, misal: <span className="font-mono">Exambro, SEB, CBTSMADIP</span>
+                          </span>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Link Unduh Aplikasi ExamBrowser (Opsional)
+                          </label>
+                          <input
+                            type="url"
+                            value={appConfig.examBrowserDownloadUrl || ''}
+                            onChange={(e) =>
+                              setAppConfig({
+                                ...appConfig,
+                                examBrowserDownloadUrl: e.target.value,
+                              })
+                            }
+                            placeholder="https://play.google.com/... atau link APK sekolah"
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-800 focus:ring-2 focus:ring-[#0095ff] outline-none"
+                          />
+                          <span className="text-[10px] text-slate-500 mt-1 block">
+                            Jika kosong, tombol unduh akan mengarahkan siswa ke pencarian ExamBrowser di Play Store.
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-blue-50/70 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="min-w-0">
+                          <div className="font-bold text-blue-950 text-[11px]">
+                            URL CBT untuk Dimasukkan ke Aplikasi ExamBrowser:
+                          </div>
+                          <div className="font-mono text-[11px] text-blue-800 truncate mt-0.5">
+                            {typeof window !== 'undefined' ? window.location.origin : ''}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const url =
+                              typeof window !== 'undefined'
+                                ? window.location.origin
+                                : '';
+                            const ok = await copyTextToClipboard(url);
+                            if (ok) {
+                              setCopiedExamBrowserUrl(true);
+                              window.setTimeout(
+                                () => setCopiedExamBrowserUrl(false),
+                                2200
+                              );
+                            }
+                          }}
+                          className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#001a6e] hover:bg-[#001454] text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                        >
+                          {copiedExamBrowserUrl ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-300" />
+                              <span>URL Tersalin</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Salin URL CBT</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

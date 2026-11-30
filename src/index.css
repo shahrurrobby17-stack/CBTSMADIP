@@ -9,10 +9,10 @@
     padding: 0;
     scroll-behavior: smooth;
     -webkit-overflow-scrolling: touch;
-    overscroll-behavior: none;
-    overscroll-behavior-y: none;
-    touch-action: pan-y;
-    overflow-x: hidden;
+    overscroll-behavior-x: none;
+    overscroll-behavior-y: contain;
+    overflow-x: clip;
+    overflow-y: auto;
   }
 
   body,
@@ -22,11 +22,9 @@
     width: 100%;
     margin: 0;
     padding: 0;
-    overflow-x: hidden;
+    overflow-x: clip;
+    overscroll-behavior-x: none;
     -webkit-overflow-scrolling: touch;
-    overscroll-behavior: none;
-    overscroll-behavior-y: none;
-    touch-action: pan-y;
   }
 
   body {
@@ -36,37 +34,36 @@
   }
 
   @media (pointer: coarse) {
-    html,
-    body,
-    #root {
-      overscroll-behavior: none;
-      overscroll-behavior-y: none;
+    html {
+      overscroll-behavior-x: none;
+      overscroll-behavior-y: contain;
       -webkit-touch-callout: none;
     }
   }
 
   :fullscreen,
   :-webkit-full-screen {
-    width: 100vw;
+    width: 100%;
+    height: 100%;
     min-height: 100svh;
     min-height: 100dvh;
     overflow-y: auto;
-    overflow-x: hidden;
+    overflow-x: clip;
     -webkit-overflow-scrolling: touch;
-    overscroll-behavior: none;
-    overscroll-behavior-y: none;
+    overscroll-behavior-x: none;
+    overscroll-behavior-y: contain;
     scroll-behavior: smooth;
     background-color: #eef1f6;
   }
 
   @media (display-mode: fullscreen) {
-    html,
-    body,
-    #root {
+    html {
       min-height: 100dvh;
       width: 100%;
-      overscroll-behavior: none;
-      overscroll-behavior-y: none;
+      overflow-y: auto;
+      overflow-x: clip;
+      overscroll-behavior-x: none;
+      overscroll-behavior-y: contain;
     }
   }
 

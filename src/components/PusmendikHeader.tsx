@@ -110,10 +110,18 @@ export const PusmendikHeader: React.FC<PusmendikHeaderProps> = ({
           <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
             <TutWuriLogo className="w-10 h-10 sm:w-12 sm:h-12 md:w-14 md:h-14 shrink-0 drop-shadow-sm" />
             <div className="leading-tight min-w-0">
-              <div className="text-[11.5px] min-[375px]:text-[12.5px] sm:text-[14px] md:text-base font-extrabold tracking-tight sm:tracking-wide text-white uppercase whitespace-nowrap">
+              <div
+                className={`text-[11.5px] min-[375px]:text-[12.5px] sm:text-[14px] md:text-base font-extrabold tracking-tight sm:tracking-wide text-white uppercase ${
+                  participantName ? 'truncate' : 'whitespace-nowrap'
+                }`}
+              >
                 CBT SMA ISLAM DIPONEGORO WAGIR
               </div>
-              <div className="text-[10px] min-[375px]:text-[11px] sm:text-xs md:text-[13px] font-normal tracking-tight sm:tracking-wide text-white/95 uppercase mt-0.5 whitespace-nowrap">
+              <div
+                className={`text-[10px] min-[375px]:text-[11px] sm:text-xs md:text-[13px] font-normal tracking-tight sm:tracking-wide text-white/95 uppercase mt-0.5 ${
+                  participantName ? 'truncate' : 'whitespace-nowrap'
+                }`}
+              >
                 APLIKASI SUMATIF AKHIR SEMESTER
               </div>
             </div>
@@ -191,12 +199,13 @@ export const PusmendikHeader: React.FC<PusmendikHeaderProps> = ({
                 {onLogout && (
                   <button
                     type="button"
+                    data-skip-fullscreen="true"
                     onClick={onLogout}
-                    className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
                     title="Keluar / Logout"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span className="hidden md:inline">Logout</span>
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                    <span>Logout</span>
                   </button>
                 )}
               </div>

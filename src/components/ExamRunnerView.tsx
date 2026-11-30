@@ -491,7 +491,7 @@ export const ExamRunnerView: React.FC<ExamRunnerViewProps> = ({
       }}
     >
       {/* Exam Main Card Container */}
-      <div className="bg-white rounded-[14px] shadow-[0_18px_45px_-12px_rgba(15,23,42,0.14)] border border-slate-200/80 flex-1 flex flex-col overflow-hidden">
+      <div className="bg-white rounded-[14px] shadow-[0_18px_45px_-12px_rgba(15,23,42,0.14)] border border-slate-200/80 flex-1 flex flex-col overflow-x-clip">
         {/* Top Header Bar inside Exam Card */}
         <div className="px-5 sm:px-7 py-4 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           {/* Left: SOAL NO. [X] */}

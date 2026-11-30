@@ -1,5 +1,14 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Play, Clock, FileText, AlertCircle } from 'lucide-react';
+import {
+  Play,
+  Clock,
+  FileText,
+  AlertCircle,
+  Lock,
+  ShieldCheck,
+  Smartphone,
+  X,
+} from 'lucide-react';
 import {
   AdminScheduleItem,
   ExamPackage,
@@ -19,6 +28,7 @@ import {
   fetchVercelStorage,
   verifyExamEntryWithServer,
 } from '../utils/vercelStorage';
+import { detectMobileExamEnvironment } from '../utils/mobileExamLock';
 
 export function cleanMapelTitle(raw?: string): string {
   return String(raw || '')
@@ -739,6 +749,8 @@ interface TestConfirmationViewProps {
   examPackage: ExamPackage;
   onStartExam: () => void;
   onBackToProfile: () => void;
+  requireScreenPinningChecklist?: boolean;
+  examBrowserUserAgent?: string;
 }
 
 export const TestConfirmationView: React.FC<TestConfirmationViewProps> = ({
@@ -746,6 +758,8 @@ export const TestConfirmationView: React.FC<TestConfirmationViewProps> = ({
   examPackage,
   onStartExam,
   onBackToProfile,
+  requireScreenPinningChecklist = true,
+  examBrowserUserAgent,
 }) => {
   const nowStr = new Date().toLocaleDateString('id-ID', {
     weekday: 'long',
@@ -754,8 +768,21 @@ export const TestConfirmationView: React.FC<TestConfirmationViewProps> = ({
     year: 'numeric',
   });
 
+  const mobileEnv = useMemo(
+    () => detectMobileExamEnvironment(examBrowserUserAgent),
+    [examBrowserUserAgent]
+  );
+  const needsMobilePinningConfirmation =
+    requireScreenPinningChecklist &&
+    mobileEnv.isTouchMobile &&
+    !mobileEnv.isExamBrowserApp;
+  const [hasConfirmedPinning, setHasConfirmedPinning] = useState(false);
+  const [showPinningHelpModal, setShowPinningHelpModal] = useState(false);
+
   const questionCount = getRealQuestions(examPackage).length;
   const hasQuestions = questionCount > 0;
+  const canStartExam =
+    hasQuestions && (!needsMobilePinningConfirmation || hasConfirmedPinning);
 
   return (
     <main className="flex-1 max-w-[1050px] w-full mx-auto px-4 sm:px-8 py-10 flex items-center justify-center">
@@ -828,6 +855,60 @@ export const TestConfirmationView: React.FC<TestConfirmationViewProps> = ({
             </div>
           )}
 
+          {mobileEnv.isTouchMobile && mobileEnv.isExamBrowserApp && (
+            <div className="mt-5 p-3 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center gap-2.5 text-xs font-semibold text-emerald-800">
+              <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600" />
+              <span>
+                Perangkat terdeteksi menggunakan <strong>Aplikasi ExamBrowser</strong> (Kunci Layar Aktif).
+              </span>
+            </div>
+          )}
+
+          {needsMobilePinningConfirmation && (
+            <div className="mt-5 p-3.5 rounded-xl bg-blue-50/80 border border-blue-200 space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-blue-950">
+                  <Lock className="w-4 h-4 text-[#001a6e] shrink-0" />
+                  <span>
+                    Kunci Layar HP Sebelum Mulai ({mobileEnv.isIOS ? 'Akses Terpandu' : 'Sematkan Aplikasi'})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-skip-fullscreen="true"
+                  onClick={() => setShowPinningHelpModal(true)}
+                  className="shrink-0 text-[11px] font-bold text-[#0066ff] hover:underline cursor-pointer"
+                >
+                  Lihat Cara
+                </button>
+              </div>
+              <p className="text-[11.5px] text-blue-900 leading-relaxed">
+                Agar tombol <strong>Home, Kembali, dan Status Bar</strong> terkunci penuh oleh HP selama ujian, aktifkan{' '}
+                <strong>
+                  {mobileEnv.isIOS
+                    ? 'Akses Terpandu (Guided Access)'
+                    : 'Sematkan Aplikasi (Screen Pinning)'}
+                </strong>{' '}
+                serta <strong>Mode Jangan Ganggu</strong> sebelum menekan tombol Mulai.
+              </p>
+              <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-white border border-blue-200/80 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={hasConfirmedPinning}
+                  onChange={(e) => setHasConfirmedPinning(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 text-[#0066ff] rounded border-slate-300 focus:ring-[#0066ff]"
+                />
+                <span className="text-[11.5px] font-semibold text-slate-800 leading-snug">
+                  Saya sudah mengaktifkan{' '}
+                  {mobileEnv.isIOS
+                    ? 'Akses Terpandu (Guided Access)'
+                    : 'Sematkan Aplikasi (Screen Pinning)'}{' '}
+                  dan Mode Jangan Ganggu di HP saya.
+                </span>
+              </label>
+            </div>
+          )}
+
           <div className="mt-7 flex flex-col sm:flex-row items-center gap-3">
             <button
               type="button"
@@ -839,7 +920,7 @@ export const TestConfirmationView: React.FC<TestConfirmationViewProps> = ({
             <button
               type="button"
               onClick={onStartExam}
-              disabled={!hasQuestions}
+              disabled={!canStartExam}
               className="w-full flex-1 py-2.5 px-6 rounded-full bg-[#0066ff] hover:bg-[#0052cc] text-white text-sm font-semibold shadow-[0_6px_16px_rgba(0,102,255,0.28)] flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Play className="w-4 h-4 fill-current" />
@@ -875,6 +956,69 @@ export const TestConfirmationView: React.FC<TestConfirmationViewProps> = ({
           </div>
         </div>
       </div>
+
+      {showPinningHelpModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-slate-200 space-y-3.5 text-slate-800 animate-cbt-slide-up">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Smartphone className="w-4 h-4 text-[#001a6e]" />
+                <h3 className="text-sm font-bold text-slate-900">
+                  {mobileEnv.isIOS
+                    ? 'Cara Akses Terpandu (iPhone/iPad)'
+                    : 'Cara Sematkan Aplikasi (Android)'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                data-skip-fullscreen="true"
+                onClick={() => setShowPinningHelpModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+                aria-label="Tutup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {mobileEnv.isIOS ? (
+              <ol className="list-decimal pl-4 space-y-1.5 text-xs text-slate-600 leading-relaxed">
+                <li>
+                  Buka <strong>Pengaturan</strong> → <strong>Aksesibilitas</strong> → aktifkan <strong>Akses Terpandu (Guided Access)</strong>.
+                </li>
+                <li>
+                  Kembali ke halaman CBT ini, tekan tombol <strong>Samping / Home 3 kali</strong> → ketuk <strong>Mulai</strong>.
+                </li>
+                <li>
+                  Setelah ujian selesai &amp; Logout, tekan tombol Samping 3 kali lagi untuk melepas kunci.
+                </li>
+              </ol>
+            ) : (
+              <ol className="list-decimal pl-4 space-y-1.5 text-xs text-slate-600 leading-relaxed">
+                <li>
+                  Pastikan <strong>Sematkan Aplikasi</strong> (<em>App Pinning / Screen Pinning</em>) sudah aktif di Pengaturan Keamanan HP.
+                </li>
+                <li>
+                  Tekan tombol <strong>Recent Apps (kotak/garis tiga)</strong> → ketuk <strong>ikon aplikasi di bagian atas</strong> → pilih <strong>Sematkan / Pin</strong>.
+                </li>
+                <li>
+                  Setelah ujian selesai &amp; Logout, tahan tombol <strong>Kembali + Recent Apps</strong> untuk melepas sematan.
+                </li>
+              </ol>
+            )}
+            <button
+              type="button"
+              data-skip-fullscreen="true"
+              onClick={() => setShowPinningHelpModal(false)}
+              className="w-full py-2 rounded-lg bg-[#0066ff] hover:bg-[#0052cc] text-white text-xs font-semibold cursor-pointer"
+            >
+              Tutup Panduan
+            </button>
+          </div>
+        </div>
+      )}
     </main>
   );
 };

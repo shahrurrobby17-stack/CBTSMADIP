@@ -3828,9 +3828,10 @@ function getServerParticipantNameKelasKey(row: unknown): string {
 }
 
 function getServerLoginPriority(state?: unknown): number {
-  if (state === 'Selesai') return 4;
-  if (state === 'Terkunci (Pelanggaran)') return 3;
-  if (state === 'Sedang Mengerjakan') return 2;
+  if (state === 'Selesai') return 5;
+  if (state === 'Terkunci (Pelanggaran)') return 4;
+  if (state === 'Sedang Mengerjakan') return 3;
+  if (state === 'Sedang Login') return 2;
   return 1;
 }
 
@@ -5428,11 +5429,16 @@ function sanitizeServerSchedules(
       continue;
     }
 
+    const mapelStatusUpdatedAt =
+      matchingMapelCfg && typeof matchingMapelCfg.statusUpdatedAt === 'number'
+        ? matchingMapelCfg.statusUpdatedAt
+        : 0;
     if (
       matchingMapelCfg &&
       String(matchingMapelCfg.status || '').trim().toLowerCase() ===
         'non aktif' &&
-      (sUpdatedAt === 0 || cfgUpdatedAt >= sUpdatedAt)
+      (sUpdatedAt === 0 ||
+        (mapelStatusUpdatedAt > 0 && mapelStatusUpdatedAt >= sUpdatedAt))
     ) {
       out.push({ ...(s as Record<string, any>), isActive: false });
       continue;
@@ -7417,9 +7423,10 @@ export default async function handler(req: any, res: any) {
           const loginNowTs = Date.now();
           const updatedLoginRow: Record<string, any> = {
             ...row,
+            loginState: 'Sedang Login',
             activeSessionNonce: sessionNonce,
             loginUpdatedAt: Math.max(
-              Number(row.loginUpdatedAt) || 0,
+              (Number(row.loginUpdatedAt) || 0) + 1,
               loginNowTs
             ),
           };
@@ -7431,6 +7438,7 @@ export default async function handler(req: any, res: any) {
                 rowUsername,
                 JSON.stringify(updatedLoginRow),
               ],
+              ['SET', META_KEY, JSON.stringify({ updatedAt: loginNowTs })],
             ];
             let nonceWrite = await kvPipeline(kv, nonceWriteCmd);
             if (!nonceWrite.ok) {
@@ -7449,14 +7457,17 @@ export default async function handler(req: any, res: any) {
               });
             }
             const cached = globalThis.__SMADIP_CBT_MEM_STORE__;
-            if (cached && Array.isArray(cached.participants)) {
-              cached.participants = (
-                cached.participants as Record<string, any>[]
-              ).map((r) =>
-                String(r?.username || '').trim().toUpperCase() === rowUsername
-                  ? updatedLoginRow
-                  : r
-              );
+            if (cached && typeof cached === 'object') {
+              if (Array.isArray(cached.participants)) {
+                cached.participants = (
+                  cached.participants as Record<string, any>[]
+                ).map((r) =>
+                  String(r?.username || '').trim().toUpperCase() === rowUsername
+                    ? updatedLoginRow
+                    : r
+                );
+              }
+              cached.updatedAt = loginNowTs;
             }
           } else {
             const updatedLocalParticipants = participantsList.map((r) =>
@@ -7467,8 +7478,15 @@ export default async function handler(req: any, res: any) {
             writeToFileAndMemory({
               ...studentExistingDoc,
               participants: updatedLocalParticipants,
+              updatedAt: loginNowTs,
             });
           }
+
+          broadcastServerRealtimeEvent({
+            type: 'storage_updated',
+            serverTime: loginNowTs,
+            updatedAt: loginNowTs,
+          });
 
           const {
             password: _omitPw,
@@ -7512,13 +7530,102 @@ export default async function handler(req: any, res: any) {
       }
 
       if (action === 'auth_logout') {
+        const logoutNowTs = Date.now();
         if (session?.sid) {
           await deleteSessionRecordInKv(kv, session.sid);
+        }
+        if (session?.role === 'student' && session.sub) {
+          const logoutUser = String(session.sub).trim().toUpperCase();
+          try {
+            if (kv) {
+              const rowPipe = await kvPipeline(kv, [
+                ['HGET', STUDENTS_HASH_KEY, logoutUser],
+              ]);
+              const currentRow = rowPipe.ok
+                ? (parseKvJsonValue(rowPipe.results[0]) as Record<string, any> | null)
+                : null;
+              if (
+                currentRow &&
+                currentRow.loginState === 'Sedang Login' &&
+                !isServerRowLockedByViolation(currentRow)
+              ) {
+                const clearedRow = {
+                  ...currentRow,
+                  loginState: 'Belum Login',
+                  loginUpdatedAt: Math.max(
+                    (Number(currentRow.loginUpdatedAt) || 0) + 1,
+                    logoutNowTs
+                  ),
+                };
+                await kvPipeline(kv, [
+                  ['HSET', STUDENTS_HASH_KEY, logoutUser, JSON.stringify(clearedRow)],
+                  ['SET', META_KEY, JSON.stringify({ updatedAt: logoutNowTs })],
+                ]);
+                const cached = globalThis.__SMADIP_CBT_MEM_STORE__;
+                if (cached && typeof cached === 'object') {
+                  if (Array.isArray(cached.participants)) {
+                    cached.participants = (
+                      cached.participants as Record<string, any>[]
+                    ).map((r) =>
+                      String(r?.username || '').trim().toUpperCase() === logoutUser
+                        ? clearedRow
+                        : r
+                    );
+                  }
+                  cached.updatedAt = logoutNowTs;
+                }
+                broadcastServerRealtimeEvent({
+                  type: 'storage_updated',
+                  serverTime: logoutNowTs,
+                  updatedAt: logoutNowTs,
+                });
+              }
+            } else {
+              const localDoc = readFromFileOrMemory();
+              if (localDoc && Array.isArray(localDoc.participants)) {
+                let changed = false;
+                const nextLocalParts = (
+                  localDoc.participants as Record<string, any>[]
+                ).map((r) => {
+                  if (
+                    String(r?.username || '').trim().toUpperCase() === logoutUser &&
+                    r.loginState === 'Sedang Login' &&
+                    !isServerRowLockedByViolation(r)
+                  ) {
+                    changed = true;
+                    return {
+                      ...r,
+                      loginState: 'Belum Login',
+                      loginUpdatedAt: Math.max(
+                        (Number(r.loginUpdatedAt) || 0) + 1,
+                        logoutNowTs
+                      ),
+                    };
+                  }
+                  return r;
+                });
+                if (changed) {
+                  writeToFileAndMemory({
+                    ...localDoc,
+                    participants: nextLocalParts,
+                    updatedAt: logoutNowTs,
+                  });
+                  broadcastServerRealtimeEvent({
+                    type: 'storage_updated',
+                    serverTime: logoutNowTs,
+                    updatedAt: logoutNowTs,
+                  });
+                }
+              }
+            }
+          } catch {
+            // ignore logout status cleanup error
+          }
         }
         return res.status(200).json({
           ok: true,
           engine,
-          serverTime: Date.now(),
+          serverTime: logoutNowTs,
         });
       }
 
@@ -7746,15 +7853,74 @@ export default async function handler(req: any, res: any) {
             }
           : undefined;
 
+        const verifyNowTs = Date.now();
+        let persistedVerifyRow: Record<string, any> = studentRow;
+        if (
+          studentRow.loginState !== 'Sedang Login' &&
+          !isServerRowLockedByViolation(studentRow)
+        ) {
+          persistedVerifyRow = {
+            ...studentRow,
+            loginState: 'Sedang Login',
+            loginUpdatedAt: Math.max(
+              (Number(studentRow.loginUpdatedAt) || 0) + 1,
+              verifyNowTs
+            ),
+          };
+          if (kv) {
+            await kvPipeline(kv, [
+              [
+                'HSET',
+                STUDENTS_HASH_KEY,
+                reqUsername,
+                JSON.stringify(persistedVerifyRow),
+              ],
+              ['SET', META_KEY, JSON.stringify({ updatedAt: verifyNowTs })],
+            ]);
+            const cached = globalThis.__SMADIP_CBT_MEM_STORE__;
+            if (cached && typeof cached === 'object') {
+              if (Array.isArray(cached.participants)) {
+                cached.participants = (
+                  cached.participants as Record<string, any>[]
+                ).map((r) =>
+                  String(r?.username || '').trim().toUpperCase() === reqUsername
+                    ? persistedVerifyRow
+                    : r
+                );
+              }
+              cached.updatedAt = verifyNowTs;
+            }
+          } else {
+            const localDoc = readFromFileOrMemory() || existing;
+            const localParts = Array.isArray(localDoc?.participants)
+              ? (localDoc.participants as Record<string, any>[])
+              : [];
+            writeToFileAndMemory({
+              ...localDoc,
+              participants: localParts.map((r) =>
+                String(r?.username || '').trim().toUpperCase() === reqUsername
+                  ? persistedVerifyRow
+                  : r
+              ),
+              updatedAt: verifyNowTs,
+            });
+          }
+          broadcastServerRealtimeEvent({
+            type: 'storage_updated',
+            serverTime: verifyNowTs,
+            updatedAt: verifyNowTs,
+          });
+        }
+
         const {
           password: _omitPw,
           activeSessionNonce: _omitNonce,
           ...safeVerifyRow
-        } = studentRow;
+        } = persistedVerifyRow;
 
         return res.status(200).json({
           ok: true,
-          serverTime: Date.now(),
+          serverTime: verifyNowTs,
           participantStatus: 'Active',
           schedule: matchedSchedule,
           schedules: allSchedules,
@@ -8001,6 +8167,12 @@ export default async function handler(req: any, res: any) {
                 };
                 writeToFileAndMemory(mergedDoc);
               }
+
+              broadcastServerRealtimeEvent({
+                type: 'storage_updated',
+                serverTime: nowTs,
+                updatedAt: nowTs,
+              });
 
               const remainingSeconds = Math.max(
                 0,
@@ -10018,7 +10190,7 @@ export default async function handler(req: any, res: any) {
             serverTime: Date.now(),
             updatedAt: merged.updatedAt,
             schedulesUpdatedAt: resolvedSchedulesUpdatedAt,
-            schedules: nextSchedules,
+            ...(hasSchedulesMutation ? { schedules: nextSchedules } : {}),
             deletedScheduleIds: combinedDeletedScheduleIds,
             deletedPackageIds: combinedDeletedPackageIds,
           });

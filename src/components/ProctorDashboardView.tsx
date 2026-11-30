@@ -80,6 +80,7 @@ export interface ProctorParticipantRow {
   kelas?: string;
   loginState:
     | 'Belum Login'
+    | 'Sedang Login'
     | 'Sedang Mengerjakan'
     | 'Selesai'
     | 'Terkunci (Pelanggaran)';
@@ -390,9 +391,10 @@ export function getParticipantNameKelasKey(
 function getLoginStatePriority(
   state?: ProctorParticipantRow['loginState']
 ): number {
-  if (state === 'Selesai') return 4;
-  if (state === 'Terkunci (Pelanggaran)') return 3;
-  if (state === 'Sedang Mengerjakan') return 2;
+  if (state === 'Selesai') return 5;
+  if (state === 'Terkunci (Pelanggaran)') return 4;
+  if (state === 'Sedang Mengerjakan') return 3;
+  if (state === 'Sedang Login') return 2;
   return 1;
 }
 
@@ -4421,7 +4423,19 @@ export const ProctorDashboardView: React.FC<ProctorDashboardViewProps> = ({
                               ) : (
                                 <div className="space-y-1">
                                   <div className="flex items-center gap-2 flex-wrap">
-                                    <span>{p.loginState}</span>
+                                    <span
+                                      className={
+                                        p.loginState === 'Sedang Mengerjakan'
+                                          ? 'inline-flex items-center px-2.5 py-0.5 rounded bg-blue-100 text-blue-700 border border-blue-200 font-bold text-[11px]'
+                                          : p.loginState === 'Sedang Login'
+                                          ? 'inline-flex items-center px-2.5 py-0.5 rounded bg-sky-100 text-sky-700 border border-sky-200 font-bold text-[11px]'
+                                          : p.loginState === 'Selesai'
+                                          ? 'inline-flex items-center px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-700 border border-emerald-200 font-bold text-[11px]'
+                                          : 'text-slate-600'
+                                      }
+                                    >
+                                      {p.loginState}
+                                    </span>
                                     {typeof p.violationCount === 'number' &&
                                       p.violationCount > 0 && (
                                         <span

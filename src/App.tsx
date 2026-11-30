@@ -66,8 +66,21 @@ import {
   startExamOnServer,
   submitExamToServer,
 } from './utils/vercelStorage';
-import { Maximize2, Power, ShieldAlert } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Maximize2,
+  Power,
+  ShieldAlert,
+  Smartphone,
+} from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  copyTextToClipboard,
+  detectMobileExamEnvironment,
+  getSafeExamBrowserUrl,
+} from './utils/mobileExamLock';
 
 type AppStage =
   | 'login'
@@ -543,11 +556,16 @@ function sanitizeClientSchedules(
       continue;
     }
 
+    const mapelStatusUpdatedAt =
+      matchingMapelCfg && typeof matchingMapelCfg.statusUpdatedAt === 'number'
+        ? matchingMapelCfg.statusUpdatedAt
+        : 0;
     if (
       matchingMapelCfg &&
       String(matchingMapelCfg.status || '').trim().toLowerCase() ===
         'non aktif' &&
-      (sUpdatedAt === 0 || cfgUpdatedAt >= sUpdatedAt)
+      (sUpdatedAt === 0 ||
+        (mapelStatusUpdatedAt > 0 && mapelStatusUpdatedAt >= sUpdatedAt))
     ) {
       out.push({ ...s, isActive: false });
       continue;
@@ -938,6 +956,10 @@ function loadNormalizedAdminSettings(): Record<string, any> {
     acakOpsi: true,
     wajibFullscreen: true,
     kunciKeluarSistem: true,
+    wajibExamBrowser: false,
+    examBrowserUserAgent: '',
+    examBrowserDownloadUrl: '',
+    wajibPanduanScreenPinning: true,
     tampilkanNilaiPeserta: false,
     minMinutesBeforeFinish: 45,
     pesanPelanggaran:
@@ -1547,6 +1569,9 @@ export default function App() {
   const isApplyingRemoteUpdate = useRef(false);
   const lastLocalMutationAt = useRef<number>(0);
   const lastScheduleMutationAtRef = useRef<number>(0);
+  const scheduleMutationSeqRef = useRef<number>(0);
+  const pendingSchedulePushCountRef = useRef<number>(0);
+  const scheduleSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const latestUpdatedAtRef = useRef<number>(0);
   const pendingPushCount = useRef<number>(0);
   const examStartedAtRef = useRef<number>(0);
@@ -1554,6 +1579,11 @@ export default function App() {
   const intentionalFullscreenExitAtRef = useRef<number>(0);
   const mobileInputFocusedAtRef = useRef<number>(0);
   const mobileStatusBarBlurTimerRef = useRef<number | null>(null);
+  const intentionalExitAllowedRef = useRef<boolean>(false);
+  const mobileLockNoticeTimerRef = useRef<number | null>(null);
+  const [mobileLockNotice, setMobileLockNotice] = useState<string | null>(null);
+  const [copiedExamBrowserGateUrl, setCopiedExamBrowserGateUrl] =
+    useState<boolean>(false);
   const draftSyncTimerRef = useRef<number | null>(null);
   const lastDraftServerSyncAtRef = useRef<number>(0);
   const lastViolationLockAtRef = useRef<number>(0);
@@ -2906,9 +2936,17 @@ export default function App() {
       };
 
       const dispatchTimestamp = localNow;
+      const mySeq = ++scheduleMutationSeqRef.current;
       pendingPushCount.current += 1;
-      dispatchScheduleSave()
-        .then((res) => {
+      pendingSchedulePushCountRef.current += 1;
+
+      const runQueuedSave = async () => {
+        try {
+          // If a newer schedule toggle has already been queued, skip sending this obsolete snapshot
+          if (scheduleMutationSeqRef.current > mySeq) {
+            return;
+          }
+          const res = await dispatchScheduleSave();
           if (res.ok) {
             updateParticipantSyncError('');
             if (typeof res.updatedAt === 'number') {
@@ -2917,7 +2955,10 @@ export default function App() {
                 res.updatedAt
               );
             }
-            if (Array.isArray(res.data?.schedules)) {
+            if (
+              scheduleMutationSeqRef.current === mySeq &&
+              Array.isArray(res.data?.schedules)
+            ) {
               const authoritativeSchs = res.data.schedules.filter((s) =>
                 Boolean(s && typeof s === 'object')
               );
@@ -2975,7 +3016,10 @@ export default function App() {
             }
             markSyncedSuccess(res.engine);
           } else {
-            if (lastScheduleMutationAtRef.current <= dispatchTimestamp) {
+            if (
+              scheduleMutationSeqRef.current === mySeq &&
+              lastScheduleMutationAtRef.current <= dispatchTimestamp
+            ) {
               schedulesRef.current = prev;
               setSchedules(prev);
               try {
@@ -2998,13 +3042,21 @@ export default function App() {
             updateParticipantSyncError(errDetail);
             console.warn('[CBT Schedules Sync]', res.status, errDetail);
           }
-        })
-        .finally(() => {
+        } finally {
           pendingPushCount.current = Math.max(
             0,
             pendingPushCount.current - 1
           );
-        });
+          pendingSchedulePushCountRef.current = Math.max(
+            0,
+            pendingSchedulePushCountRef.current - 1
+          );
+        }
+      };
+
+      scheduleSaveQueueRef.current = scheduleSaveQueueRef.current
+        .catch(() => {})
+        .then(runQueuedSave);
     },
     [
       broadcastLocalRealtimeUpdate,
@@ -3468,17 +3520,20 @@ export default function App() {
             healPackagesPayload = packagesRef.current;
           }
 
-          // 3. Schedules CRDT reconciliation by per-schedule updatedAt (Admin-only write authority)
+          // 3. Schedules reconciliation (Admin-only write authority; never let stale GETs or idle Admin tabs revert schedule toggles)
           let healSchedulesPayload: AdminScheduleItem[] | undefined;
           const localHasActiveOrCustomSchedules =
             !isDefaultInactiveSchedulesList(schedulesRef.current);
           const remoteHasSchedulesArray = Array.isArray(res.data.schedules);
+          const hasInFlightOrNewerLocalSchedule =
+            isAdminStage &&
+            (pendingSchedulePushCountRef.current > 0 ||
+              lastScheduleMutationAtRef.current >= fetchStartedAt ||
+              Date.now() - lastScheduleMutationAtRef.current < 4_000);
           const canTrustServerSchedules =
             !isAdminStage ||
             (res.engine !== 'vercel-serverless' &&
-              pendingPushCount.current === 0 &&
-              !participantSyncErrorRef.current &&
-              Date.now() - lastScheduleMutationAtRef.current > 8_000);
+              !hasInFlightOrNewerLocalSchedule);
 
           if (
             Array.isArray(res.data.deletedScheduleIds) &&
@@ -3490,7 +3545,9 @@ export default function App() {
             );
           }
 
-          if (remoteHasSchedulesArray) {
+          if (hasInFlightOrNewerLocalSchedule) {
+            // Skip overwriting local schedules while Admin's toggle save is still in-flight or newer than this GET
+          } else if (remoteHasSchedulesArray) {
             const rawRemoteSchedules = res.data.schedules!.filter((s) =>
               Boolean(s && typeof s === 'object')
             );
@@ -3514,10 +3571,16 @@ export default function App() {
                 strippedRemoteScheduleIds
               );
             }
-            // Non-admin callers (students, login page, proctors) AND idle Admin tabs on persistent DB
-            // ALWAYS trust server schedules authoritatively so stale localStorage never resurrects old active schedules.
+            const remoteIsColdDemoOnly =
+              cleanRemoteSchedules.length === 0 ||
+              isDefaultInactiveSchedulesList(cleanRemoteSchedules);
+            // Non-admin callers AND Admin tabs on persistent DB always trust server schedules authoritatively.
+            // Only merge with local schedules if the server appears cold-started (empty/demo-only) on ephemeral storage.
             const rawMergedSchedules =
-              isAdminStage && !canTrustServerSchedules
+              isAdminStage &&
+              !canTrustServerSchedules &&
+              remoteIsColdDemoOnly &&
+              localHasActiveOrCustomSchedules
                 ? mergeSchedulesByTimestamp(
                     cleanRemoteSchedules,
                     schedulesRef.current,
@@ -3534,32 +3597,18 @@ export default function App() {
             schedulesRef.current = mergedSchedules;
             setSchedules(mergedSchedules);
 
-            // If server still returned zombie/deleted schedules that were stripped by sanitizeClientSchedules,
-            // or if Admin has un-synced local mutations on ephemeral storage, heal schedules up to server
+            // Only heal schedules up to server when server had zombie deleted schedules or cold-started to demo-only.
+            // Never force-replace server schedules from an idle Admin poll just because isActive differs (prevents multi-tab/clock-skew flip-flops).
             const serverHadZombieOrDeletedSchedules =
               strippedRemoteScheduleIds.length > 0;
             if (
               (isAdminOrProctorStage && serverHadZombieOrDeletedSchedules) ||
-              (isAdminStage && !canTrustServerSchedules)
+              (isAdminStage &&
+                !canTrustServerSchedules &&
+                remoteIsColdDemoOnly &&
+                localHasActiveOrCustomSchedules)
             ) {
-              const remoteById = new Map<string, AdminScheduleItem>();
-              rawRemoteSchedules.forEach((s) => {
-                if (s && s.id) remoteById.set(s.id, s);
-              });
-              const serverNeedsScheduleHeal =
-                serverHadZombieOrDeletedSchedules ||
-                mergedSchedules.length !== rawRemoteSchedules.length ||
-                mergedSchedules.some((m) => {
-                  const r = remoteById.get(m.id);
-                  return (
-                    !r ||
-                    r.isActive !== m.isActive ||
-                    (m.updatedAt || 0) > (r.updatedAt || 0)
-                  );
-                });
-              if (serverNeedsScheduleHeal) {
-                healSchedulesPayload = mergedSchedules;
-              }
+              healSchedulesPayload = mergedSchedules;
             }
           } else if (isAdminStage && localHasActiveOrCustomSchedules) {
             healSchedulesPayload = sanitizeClientSchedules(
@@ -3990,7 +4039,8 @@ export default function App() {
       if (cancelled) return;
       const isAdminActiveTab =
         stageRef.current === 'admin_dashboard' &&
-        Date.now() - lastScheduleMutationAtRef.current < 3_000;
+        (pendingSchedulePushCountRef.current > 0 ||
+          Date.now() - lastScheduleMutationAtRef.current < 8_000);
       if (isAdminActiveTab) return;
 
       if (Array.isArray(incomingPayload.deletedScheduleIds)) {
@@ -5207,76 +5257,6 @@ export default function App() {
       }
     };
 
-    // Block top-edge downward swipe & pull-to-refresh / overscroll-down on mobile phones
-    // so students cannot drag down the browser bar or top status-bar area from inside the app
-    let touchStartX = 0;
-    let touchStartY = 0;
-    let isTopEdgeSwipe = false;
-
-    const hasScrollableAncestorAboveTop = (target: EventTarget | null): boolean => {
-      let el = target instanceof HTMLElement ? target : null;
-      while (el && el !== document.body && el !== document.documentElement) {
-        if (el.scrollHeight > el.clientHeight + 1 && el.scrollTop > 1) {
-          const style = window.getComputedStyle(el);
-          if (
-            style.overflowY === 'auto' ||
-            style.overflowY === 'scroll' ||
-            style.overflowY === 'overlay'
-          ) {
-            return true;
-          }
-        }
-        el = el.parentElement;
-      }
-      return false;
-    };
-
-    const handleMobileTouchStart = (evt: TouchEvent) => {
-      if (!isMobilePhoneDevice()) return;
-      if (evt.touches.length === 1) {
-        touchStartX = evt.touches[0].clientX;
-        touchStartY = evt.touches[0].clientY;
-        isTopEdgeSwipe = touchStartY <= 48;
-      } else if (evt.touches.length > 1) {
-        touchStartY = evt.touches[0]?.clientY ?? 0;
-        isTopEdgeSwipe = touchStartY <= 64;
-      }
-    };
-
-    const handleMobileTouchMove = (evt: TouchEvent) => {
-      if (!isMobilePhoneDevice()) return;
-      if (!evt.cancelable) return;
-      if (evt.touches.length > 1) {
-        if (isTopEdgeSwipe) {
-          evt.preventDefault();
-        }
-        return;
-      }
-      if (evt.touches.length !== 1) return;
-      const dy = evt.touches[0].clientY - touchStartY;
-      const dx = evt.touches[0].clientX - touchStartX;
-      const isDownwardDrag = dy > 4 && Math.abs(dy) >= Math.abs(dx) * 0.75;
-      if (!isDownwardDrag) return;
-
-      if (isTopEdgeSwipe) {
-        evt.preventDefault();
-        return;
-      }
-
-      const pageScrollTop =
-        window.scrollY ||
-        document.documentElement.scrollTop ||
-        document.body.scrollTop ||
-        0;
-      if (
-        dy > 6 &&
-        pageScrollTop <= 1 &&
-        !hasScrollableAncestorAboveTop(evt.target)
-      ) {
-        evt.preventDefault();
-      }
-    };
-
     const handleFocusIn = (evt: FocusEvent) => {
       const target = evt.target as HTMLElement | null;
       if (
@@ -5292,15 +5272,7 @@ export default function App() {
     // Attempt immediately on mount / stage load
     requestMobileImmersiveFullscreen();
 
-    // Re-enter fullscreen seamlessly on click (without interrupting input focus/virtual keyboards on touchstart)
-    document.addEventListener('touchstart', handleMobileTouchStart, {
-      capture: true,
-      passive: true,
-    });
-    document.addEventListener('touchmove', handleMobileTouchMove, {
-      capture: true,
-      passive: false,
-    });
+    // Re-enter fullscreen seamlessly on click (without blocking mobile touch scrolling or input focus)
     document.addEventListener('focusin', handleFocusIn, { capture: true });
     document.addEventListener('click', triggerImmersiveFullscreen, {
       capture: true,
@@ -5315,12 +5287,6 @@ export default function App() {
     });
 
     return () => {
-      document.removeEventListener('touchstart', handleMobileTouchStart, {
-        capture: true,
-      });
-      document.removeEventListener('touchmove', handleMobileTouchMove, {
-        capture: true,
-      });
       document.removeEventListener('focusin', handleFocusIn, {
         capture: true,
       });
@@ -5338,11 +5304,246 @@ export default function App() {
     requestMobileImmersiveFullscreen,
   ]);
 
+  const showMobileLockNotice = useCallback((message: string) => {
+    setMobileLockNotice(message);
+    if (mobileLockNoticeTimerRef.current !== null) {
+      window.clearTimeout(mobileLockNoticeTimerRef.current);
+    }
+    mobileLockNoticeTimerRef.current = window.setTimeout(() => {
+      mobileLockNoticeTimerRef.current = null;
+      setMobileLockNotice(null);
+    }, 3800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (mobileLockNoticeTimerRef.current !== null) {
+        window.clearTimeout(mobileLockNoticeTimerRef.current);
+        mobileLockNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const isStudentLoggedInStage =
+    stage === 'confirm_participant' ||
+    stage === 'confirm_test' ||
+    stage === 'exam_running' ||
+    stage === 'exam_result';
+
+  // Anti-exit lockdown for logged-in student CBT sessions (especially mobile phones):
+  // - Traps browser/hardware Back button via History API sentinel states
+  // - Blocks accidental tab close/reload via beforeunload unless Logout is pressed
+  // - Blocks ONLY strict screen-edge gestures (top <= 28px status-bar pull & side <= 22px swipe-back)
+  //   while leaving middle-screen vertical touch scrolling 100% untouched
+  useEffect(() => {
+    if (!isStudentLoggedInStage) {
+      setMobileLockNotice(null);
+      return;
+    }
+
+    intentionalExitAllowedRef.current = false;
+
+    const pushLockHistorySentinel = (tag: string) => {
+      try {
+        window.history.pushState(
+          { cbtLocked: true, tag, ts: Date.now() },
+          '',
+          window.location.href
+        );
+      } catch {
+        // Ignore History API restrictions
+      }
+    };
+
+    // Push two sentinel entries so single or rapid double Back presses stay trapped inside CBT
+    pushLockHistorySentinel('init-1');
+    pushLockHistorySentinel('init-2');
+
+    const handlePopState = () => {
+      if (intentionalExitAllowedRef.current) return;
+      pushLockHistorySentinel('retrap');
+      if (isMobilePhoneDevice()) {
+        requestMobileImmersiveFullscreen();
+      } else if (stage === 'exam_running') {
+        requestCbtFullscreen();
+      }
+      showMobileLockNotice(
+        stage === 'exam_running'
+          ? 'Tombol Kembali dinonaktifkan! Selesaikan ujian atau tekan tombol Logout untuk keluar.'
+          : 'Tombol Kembali dinonaktifkan! Siswa hanya dapat keluar melalui tombol Logout.'
+      );
+    };
+
+    const handleBeforeUnload = (evt: BeforeUnloadEvent) => {
+      if (intentionalExitAllowedRef.current) return;
+      if (stage === 'exam_result') return;
+      evt.preventDefault();
+      evt.returnValue = '';
+    };
+
+    const handleBackShortcutKeyDown = (evt: KeyboardEvent) => {
+      if (intentionalExitAllowedRef.current) return;
+      const key = evt.key;
+      const isBackKey =
+        key === 'BrowserBack' ||
+        key === 'GoBack' ||
+        (evt.altKey && key === 'ArrowLeft');
+      if (isBackKey) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        showMobileLockNotice(
+          'Tombol Kembali dinonaktifkan! Siswa hanya dapat keluar melalui tombol Logout.'
+        );
+      }
+    };
+
+    const isTouchMobile = isRealTouchMobileDevice();
+    let edgeTouchStartX = 0;
+    let edgeTouchStartY = 0;
+    let isTopEdgeTouch = false;
+    let isSideEdgeTouch = false;
+    let lastEdgeNoticeAt = 0;
+
+    const handleEdgeTouchStart = (evt: TouchEvent) => {
+      if (evt.touches.length !== 1) {
+        isTopEdgeTouch = false;
+        isSideEdgeTouch = false;
+        return;
+      }
+      const touch = evt.touches[0];
+      edgeTouchStartX = touch.clientX;
+      edgeTouchStartY = touch.clientY;
+      // Strict bezel thresholds so normal vertical scrolling anywhere on the page is never blocked
+      isTopEdgeTouch = touch.clientY <= 28;
+      isSideEdgeTouch =
+        touch.clientX <= 22 || touch.clientX >= window.innerWidth - 22;
+    };
+
+    const handleEdgeTouchMove = (evt: TouchEvent) => {
+      if (evt.touches.length !== 1) {
+        isTopEdgeTouch = false;
+        isSideEdgeTouch = false;
+        return;
+      }
+      if (!isTopEdgeTouch && !isSideEdgeTouch) {
+        return;
+      }
+      const touch = evt.touches[0];
+      const dx = touch.clientX - edgeTouchStartX;
+      const dy = touch.clientY - edgeTouchStartY;
+
+      // Block top bezel downward pull (status bar / notification shade / pull-to-refresh)
+      if (isTopEdgeTouch && dy > 6 && Math.abs(dy) > Math.abs(dx)) {
+        if (evt.cancelable) {
+          evt.preventDefault();
+        }
+        requestMobileImmersiveFullscreen();
+        const now = Date.now();
+        if (now - lastEdgeNoticeAt > 2000) {
+          lastEdgeNoticeAt = now;
+          showMobileLockNotice(
+            'Menarik status bar dilarang! Gunakan tombol Logout untuk keluar dari CBT.'
+          );
+        }
+        return;
+      }
+
+      // Block left/right edge inward swipe (Android/iOS edge-swipe Back gesture)
+      if (isSideEdgeTouch && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+        if (evt.cancelable) {
+          evt.preventDefault();
+        }
+        requestMobileImmersiveFullscreen();
+        const now = Date.now();
+        if (now - lastEdgeNoticeAt > 2000) {
+          lastEdgeNoticeAt = now;
+          showMobileLockNotice(
+            'Gestur kembali dinonaktifkan! Gunakan tombol Logout untuk keluar.'
+          );
+        }
+      }
+    };
+
+    const resetEdgeTouch = () => {
+      isTopEdgeTouch = false;
+      isSideEdgeTouch = false;
+    };
+
+    const handleMobileContextMenu = (evt: MouseEvent) => {
+      const target = evt.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+      ) {
+        return;
+      }
+      evt.preventDefault();
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('keydown', handleBackShortcutKeyDown, {
+      capture: true,
+    });
+
+    if (isTouchMobile) {
+      document.addEventListener('touchstart', handleEdgeTouchStart, {
+        capture: true,
+        passive: true,
+      });
+      document.addEventListener('touchmove', handleEdgeTouchMove, {
+        capture: true,
+        passive: false,
+      });
+      document.addEventListener('touchend', resetEdgeTouch, {
+        capture: true,
+        passive: true,
+      });
+      document.addEventListener('touchcancel', resetEdgeTouch, {
+        capture: true,
+        passive: true,
+      });
+      document.addEventListener('contextmenu', handleMobileContextMenu);
+    }
+
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('keydown', handleBackShortcutKeyDown, {
+        capture: true,
+      });
+      if (isTouchMobile) {
+        document.removeEventListener('touchstart', handleEdgeTouchStart, {
+          capture: true,
+        });
+        document.removeEventListener('touchmove', handleEdgeTouchMove, {
+          capture: true,
+        });
+        document.removeEventListener('touchend', resetEdgeTouch, {
+          capture: true,
+        });
+        document.removeEventListener('touchcancel', resetEdgeTouch, {
+          capture: true,
+        });
+        document.removeEventListener('contextmenu', handleMobileContextMenu);
+      }
+    };
+  }, [
+    isStudentLoggedInStage,
+    stage,
+    isMobilePhoneDevice,
+    isRealTouchMobileDevice,
+    requestMobileImmersiveFullscreen,
+    requestCbtFullscreen,
+    showMobileLockNotice,
+  ]);
+
   const handleExitApp = useCallback(() => {
     setShowExitAppConfirmModal(true);
   }, []);
 
   const handleConfirmExitApp = useCallback(() => {
+    intentionalExitAllowedRef.current = true;
     // 1. Keluar dari mode fullscreen
     exitCbtFullscreen();
 
@@ -5809,11 +6010,18 @@ export default function App() {
           handleUpdateParticipants((prev) =>
             prev.map((row) =>
               row.username.toUpperCase() === participant.username.toUpperCase() &&
-              row.loginState === 'Sedang Mengerjakan'
-                ? { ...row, loginState: 'Belum Login', requestReset: false }
+              (row.loginState === 'Sedang Login' ||
+                row.loginState === 'Sedang Mengerjakan')
+                ? {
+                    ...row,
+                    loginState: 'Belum Login',
+                    requestReset: false,
+                    loginUpdatedAt: Date.now(),
+                  }
                 : row
             )
           );
+          void logoutFromServer();
           clearAuthSessionToken();
           setStage('login');
         } else if (stage === 'exam_result') {
@@ -5868,9 +6076,17 @@ export default function App() {
               return;
             }
             requestMobileImmersiveFullscreen();
-          }, 350);
+            showMobileLockNotice(
+              'Jangan menarik status bar atau keluar dari layar penuh saat ujian!'
+            );
+          }, 200);
         } else {
           requestMobileImmersiveFullscreen();
+          if (isStudentLoggedInStage) {
+            showMobileLockNotice(
+              'Mode layar penuh dikunci. Gunakan tombol Logout untuk keluar dari CBT.'
+            );
+          }
         }
       }
     };
@@ -5898,6 +6114,8 @@ export default function App() {
     isStandaloneAppOrWebView,
     detectMobileSplitScreen,
     showExitAppConfirmModal,
+    isStudentLoggedInStage,
+    showMobileLockNotice,
     stage,
     examSubmissionStatus,
     lockStudentByViolation,
@@ -6046,7 +6264,7 @@ export default function App() {
             ? 'Menarik status bar / panel notifikasi atau membuka jendela lain saat ujian berlangsung'
             : 'Berpindah jendela aplikasi / kehilangan fokus layar ujian saat ujian berlangsung'
         );
-      }, 700);
+      }, isMobilePhoneDevice() ? 350 : 700);
     };
 
     const handleWindowFocus = () => {
@@ -6374,12 +6592,27 @@ export default function App() {
 
     requestCbtFullscreen();
 
-    // Keep local participant cache in sync on login without dispatching a competing participantPatch
+    // Keep local participant cache in sync on login with 'Sedang Login' state
+    const resolvedLoginStateOnEntry: ProctorParticipantRow['loginState'] =
+      (serverOwnRow?.loginState as ProctorParticipantRow['loginState']) ||
+      'Sedang Login';
     const localLoginUpdated = sanitizeParticipantRows(
       participantsRef.current.some(
         (row) => row.username.trim().toUpperCase() === resolvedUsername
       )
-        ? participantsRef.current
+        ? participantsRef.current.map((row) =>
+            row.username.trim().toUpperCase() === resolvedUsername &&
+            row.loginState !== 'Terkunci (Pelanggaran)'
+              ? {
+                  ...row,
+                  loginState: resolvedLoginStateOnEntry,
+                  loginUpdatedAt: Math.max(
+                    Number(row.loginUpdatedAt) || 0,
+                    Number(serverOwnRow?.loginUpdatedAt) || Date.now()
+                  ),
+                }
+              : row
+          )
         : [
             {
               id: String(serverOwnRow?.id || `p_${Date.now()}`),
@@ -6391,9 +6624,8 @@ export default function App() {
               kelompok: String(serverOwnRow?.kelompok || '1'),
               kelas: resolvedKelas,
               ...(serverOwnRow?.ruang ? { ruang: String(serverOwnRow.ruang) } : {}),
-              loginState:
-                (serverOwnRow?.loginState as ProctorParticipantRow['loginState']) ||
-                'Belum Login',
+              loginState: resolvedLoginStateOnEntry,
+              loginUpdatedAt: Number(serverOwnRow?.loginUpdatedAt) || Date.now(),
               requestReset: Boolean(serverOwnRow?.requestReset),
             },
             ...participantsRef.current,
@@ -6437,6 +6669,44 @@ export default function App() {
     }
     requestCbtFullscreen();
     setParticipant(updatedProfile);
+    const cleanUser = updatedProfile.username.trim().toUpperCase();
+    if (cleanUser) {
+      const nowTs = Date.now();
+      const applyConfirmLoginState = (
+        prev: ProctorParticipantRow[]
+      ): ProctorParticipantRow[] =>
+        sanitizeParticipantRows(
+          prev.map((row) =>
+            row.username.trim().toUpperCase() === cleanUser &&
+            row.loginState !== 'Terkunci (Pelanggaran)'
+              ? {
+                  ...row,
+                  loginState: 'Sedang Login',
+                  loginUpdatedAt: Math.max(
+                    Number(row.loginUpdatedAt) || 0,
+                    nowTs
+                  ),
+                }
+              : row
+          )
+        );
+      if (hasAuthSessionToken()) {
+        // verify_exam_entry already persists 'Sedang Login' on server; update local cache immediately
+        const nextRows = applyConfirmLoginState(participantsRef.current);
+        participantsRef.current = nextRows;
+        setParticipants(nextRows);
+        try {
+          localStorage.setItem(
+            STORAGE_KEYS.PARTICIPANTS,
+            JSON.stringify(nextRows)
+          );
+        } catch {
+          // ignore
+        }
+      } else {
+        handleUpdateParticipants(applyConfirmLoginState);
+      }
+    }
     setStage('confirm_test');
   };
 
@@ -7400,7 +7670,8 @@ export default function App() {
           ? {
               ...row,
               loginState:
-                row.loginState === 'Sedang Mengerjakan'
+                row.loginState === 'Sedang Mengerjakan' ||
+                row.loginState === 'Sedang Login'
                   ? 'Belum Login'
                   : row.loginState,
               requestReset: false,
@@ -7454,13 +7725,20 @@ export default function App() {
       );
       return;
     }
+    intentionalExitAllowedRef.current = true;
     setLockedRunningPackage(null);
     if (stage === 'confirm_participant' || stage === 'confirm_test') {
       handleUpdateParticipants((prev) =>
         prev.map((row) =>
           row.username.toUpperCase() === participant.username.toUpperCase() &&
-          row.loginState === 'Sedang Mengerjakan'
-            ? { ...row, loginState: 'Belum Login', requestReset: false }
+          (row.loginState === 'Sedang Login' ||
+            row.loginState === 'Sedang Mengerjakan')
+            ? {
+                ...row,
+                loginState: 'Belum Login',
+                requestReset: false,
+                loginUpdatedAt: Date.now(),
+              }
             : row
         )
       );
@@ -7683,6 +7961,16 @@ export default function App() {
           onRefreshParticipants={() => syncFromVercelCloud({ force: true })}
           sessionNotice={sessionReplacedNotice}
           onClearSessionNotice={() => setSessionReplacedNotice(null)}
+          examBrowserUserAgent={
+            typeof adminSettings.examBrowserUserAgent === 'string'
+              ? adminSettings.examBrowserUserAgent
+              : ''
+          }
+          examBrowserDownloadUrl={
+            typeof adminSettings.examBrowserDownloadUrl === 'string'
+              ? adminSettings.examBrowserDownloadUrl
+              : ''
+          }
         />
       )}
 
@@ -7867,6 +8155,14 @@ export default function App() {
           examPackage={selectedPackage}
           onStartExam={handleStartExam}
           onBackToProfile={() => setStage('confirm_participant')}
+          requireScreenPinningChecklist={
+            adminSettings.wajibPanduanScreenPinning !== false
+          }
+          examBrowserUserAgent={
+            typeof adminSettings.examBrowserUserAgent === 'string'
+              ? adminSettings.examBrowserUserAgent
+              : ''
+          }
         />
       )}
 
@@ -7991,6 +8287,142 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Notifikasi Penguncian Tombol Kembali & Status Bar di HP Siswa */}
+      {mobileLockNotice && isStudentLoggedInStage && (
+        <div
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-[9997] w-[calc(100%-1.5rem)] max-w-md pointer-events-none"
+          role="alert"
+        >
+          <div className="pointer-events-auto bg-rose-700 text-white rounded-xl px-3.5 py-2.5 shadow-2xl border border-rose-400/60 flex items-center gap-2.5 text-xs font-semibold leading-snug">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-amber-200" />
+            <span className="flex-1">{mobileLockNotice}</span>
+            <button
+              type="button"
+              data-skip-fullscreen="true"
+              onClick={() => setMobileLockNotice(null)}
+              className="shrink-0 px-2 py-0.5 rounded bg-white/15 hover:bg-white/25 text-[11px] font-bold cursor-pointer"
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Gerbang Wajib ExamBrowser Khusus HP Siswa (jika diaktifkan oleh Administrator) */}
+      {(() => {
+        if (isAdminOrProctorStageOrAuth) return null;
+        if (!adminSettings.wajibExamBrowser) return null;
+        const env = detectMobileExamEnvironment(
+          typeof adminSettings.examBrowserUserAgent === 'string'
+            ? adminSettings.examBrowserUserAgent
+            : ''
+        );
+        if (!env.isTouchMobile || env.isExamBrowserApp) return null;
+        const downloadUrl = getSafeExamBrowserUrl(
+          typeof adminSettings.examBrowserDownloadUrl === 'string'
+            ? adminSettings.examBrowserDownloadUrl
+            : ''
+        );
+        const currentOriginUrl =
+          typeof window !== 'undefined' ? window.location.origin : '';
+        return (
+          <div
+            className="fixed inset-0 z-[9996] bg-slate-950/95 backdrop-blur-xl flex items-center justify-center p-5 overflow-y-auto"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-blue-200 space-y-4 my-auto text-slate-800">
+              <div className="w-14 h-14 mx-auto rounded-full bg-blue-100 flex items-center justify-center text-[#001a6e]">
+                <Smartphone className="w-7 h-7" />
+              </div>
+              <div className="text-center space-y-1.5">
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Wajib Buka via Aplikasi ExamBrowser
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Untuk mengunci tombol <strong>Home, Kembali, dan Status Bar</strong> secara penuh dan mencegah kecurangan, ujian di HP wajib dibuka melalui aplikasi <strong>ExamBrowser</strong>.
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                <div className="font-bold text-slate-800">Langkah Membuka Ujian:</div>
+                <ol className="list-decimal pl-4 space-y-1 text-[11.5px] text-slate-600">
+                  <li>Salin URL CBT di bawah ini.</li>
+                  <li>Buka aplikasi <strong>ExamBrowser</strong> di HP Anda.</li>
+                  <li>Tempelkan URL CBT lalu masuk menggunakan akun peserta.</li>
+                </ol>
+                <div className="bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-slate-700 break-all">
+                  {currentOriginUrl}
+                </div>
+              </div>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  data-skip-fullscreen="true"
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(currentOriginUrl);
+                    if (ok) {
+                      setCopiedExamBrowserGateUrl(true);
+                      window.setTimeout(
+                        () => setCopiedExamBrowserGateUrl(false),
+                        2200
+                      );
+                    }
+                  }}
+                  className="w-full py-2.5 px-4 rounded-xl bg-[#001a6e] hover:bg-[#001454] text-white text-xs font-bold inline-flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+                >
+                  {copiedExamBrowserGateUrl ? (
+                    <>
+                      <Check className="w-4 h-4 text-emerald-300" />
+                      <span>URL CBT Berhasil Disalin</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-4 h-4" />
+                      <span>Salin URL CBT</span>
+                    </>
+                  )}
+                </button>
+                <a
+                  href={downloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-skip-fullscreen="true"
+                  className="w-full py-2.5 px-4 rounded-xl bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[#001a6e] text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Unduh / Cari Aplikasi ExamBrowser</span>
+                </a>
+              </div>
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-center gap-3 text-[11px] text-slate-500">
+                <button
+                  type="button"
+                  data-skip-fullscreen="true"
+                  onClick={() => {
+                    cancelAuthSpinner();
+                    setStage('proctor_login');
+                  }}
+                  className="hover:text-[#0066ff] font-semibold cursor-pointer"
+                >
+                  Login Proktor
+                </button>
+                <span>•</span>
+                <button
+                  type="button"
+                  data-skip-fullscreen="true"
+                  onClick={() => {
+                    cancelAuthSpinner();
+                    setStage('admin_login');
+                  }}
+                  className="hover:text-[#0066ff] font-semibold cursor-pointer"
+                >
+                  Login Administrator
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Blocker Layar Belah (Split-Screen / Floating Window) Khusus HP Siswa */}
       {isMobileSplitScreenBlocked && !isAdminOrProctorStageOrAuth && (
