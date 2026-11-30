@@ -1,7 +1,13 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import Redis from 'ioredis';
+import IORedis from 'ioredis';
+
+type RedisClientInstance = InstanceType<typeof IORedis>;
+const RedisCtor: typeof IORedis =
+  typeof IORedis === 'function'
+    ? IORedis
+    : ((IORedis as unknown as { default?: typeof IORedis }).default ?? IORedis);
 
 const STORAGE_KEY = 'smadip_cbt_vercel_storage_v1';
 const STUDENTS_HASH_KEY = 'smadip_cbt_vercel_students_v1';
@@ -26,7 +32,7 @@ declare global {
   // eslint-disable-next-line no-var
   var __SMADIP_CBT_SESSION_SECRET__: string | undefined;
   // eslint-disable-next-line no-var
-  var __SMADIP_CBT_REDIS_CLIENTS__: Map<string, Redis> | undefined;
+  var __SMADIP_CBT_REDIS_CLIENTS__: Map<string, RedisClientInstance> | undefined;
 }
 
 const DEFAULT_DEMO_PARTICIPANT_IDS = new Set([
@@ -865,19 +871,27 @@ function getKvConfig(): KvConfig | null {
   return null;
 }
 
-function getRedisClient(redisUrl: string): Redis {
+function getRedisClient(redisUrl: string): {
+  client: RedisClientInstance;
+  wasCached: boolean;
+} {
   if (!globalThis.__SMADIP_CBT_REDIS_CLIENTS__) {
-    globalThis.__SMADIP_CBT_REDIS_CLIENTS__ = new Map<string, Redis>();
+    globalThis.__SMADIP_CBT_REDIS_CLIENTS__ = new Map<string, RedisClientInstance>();
   }
   const existing = globalThis.__SMADIP_CBT_REDIS_CLIENTS__.get(redisUrl);
-  if (existing && existing.status !== 'end') {
-    return existing;
+  if (
+    existing &&
+    existing.status !== 'end' &&
+    existing.status !== 'close'
+  ) {
+    return { client: existing, wasCached: true };
   }
-  const client = new Redis(redisUrl, {
+  const client = new RedisCtor(redisUrl, {
     lazyConnect: true,
-    maxRetriesPerRequest: 2,
+    maxRetriesPerRequest: 1,
+    retryStrategy: () => null,
     enableReadyCheck: false,
-    connectTimeout: 5000,
+    connectTimeout: 2500,
     ...(redisUrl.toLowerCase().startsWith('rediss://')
       ? { tls: { rejectUnauthorized: false } }
       : {}),
@@ -886,7 +900,7 @@ function getRedisClient(redisUrl: string): Redis {
     // Handled per-command in kvPipeline so background socket events never crash serverless invocations
   });
   globalThis.__SMADIP_CBT_REDIS_CLIENTS__.set(redisUrl, client);
-  return client;
+  return { client, wasCached: false };
 }
 
 function parseKvHashResult(raw: unknown): Record<string, Record<string, any>> {
@@ -970,13 +984,17 @@ async function kvPipeline(
     const runRedisPipeline = async (): Promise<{
       ok: boolean;
       results: unknown[];
+      wasCached: boolean;
     }> => {
-      const client = getRedisClient(kv.url);
+      const { client, wasCached } = getRedisClient(kv.url);
       if (client.status === 'wait') {
         await Promise.race([
           client.connect(),
           new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Redis connect timeout')), timeoutMs)
+            setTimeout(
+              () => reject(new Error('Redis connect timeout')),
+              Math.min(timeoutMs, 3000)
+            )
           ),
         ]);
       }
@@ -1000,7 +1018,7 @@ async function kvPipeline(
         ),
       ]);
       if (!Array.isArray(rawExec)) {
-        return { ok: false, results: [] };
+        return { ok: false, results: [], wasCached };
       }
       let hasError = false;
       const results = rawExec.map(([err, val]) => {
@@ -1010,22 +1028,34 @@ async function kvPipeline(
         }
         return val;
       });
-      return { ok: !hasError, results };
+      return { ok: !hasError, results, wasCached };
     };
 
+    const hadCached = Boolean(
+      globalThis.__SMADIP_CBT_REDIS_CLIENTS__?.has(kv.url)
+    );
     try {
-      return await runRedisPipeline();
+      const first = await runRedisPipeline();
+      return { ok: first.ok, results: first.results };
     } catch {
-      try {
-        const stale = globalThis.__SMADIP_CBT_REDIS_CLIENTS__?.get(kv.url);
-        if (stale) {
+      const stale = globalThis.__SMADIP_CBT_REDIS_CLIENTS__?.get(kv.url);
+      if (stale) {
+        try {
           stale.disconnect();
-          globalThis.__SMADIP_CBT_REDIS_CLIENTS__?.delete(kv.url);
+        } catch {
+          // ignore
         }
-        return await runRedisPipeline();
-      } catch {
-        return { ok: false, results: [] };
+        globalThis.__SMADIP_CBT_REDIS_CLIENTS__?.delete(kv.url);
       }
+      if (hadCached) {
+        try {
+          const second = await runRedisPipeline();
+          return { ok: second.ok, results: second.results };
+        } catch {
+          return { ok: false, results: [] };
+        }
+      }
+      return { ok: false, results: [] };
     }
   }
 
@@ -3246,13 +3276,13 @@ async function resolveSessionSigningSecret(
   }
 
   if (kv) {
-    const retryDelays = [0, 100, 250];
+    const retryDelays = [0, 100];
     for (const delayMs of retryDelays) {
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
       try {
-        const readPipe = await kvPipeline(kv, [['GET', SESSION_SECRET_KEY]]);
+        const readPipe = await kvPipeline(kv, [['GET', SESSION_SECRET_KEY]], 2500);
         const existingSecret =
           readPipe.ok && typeof readPipe.results[0] === 'string'
             ? readPipe.results[0].trim()
@@ -3263,10 +3293,14 @@ async function resolveSessionSigningSecret(
         }
 
         const generated = crypto.randomBytes(32).toString('hex');
-        const setPipe = await kvPipeline(kv, [
-          ['SET', SESSION_SECRET_KEY, generated, 'NX'],
-          ['GET', SESSION_SECRET_KEY],
-        ]);
+        const setPipe = await kvPipeline(
+          kv,
+          [
+            ['SET', SESSION_SECRET_KEY, generated, 'NX'],
+            ['GET', SESSION_SECRET_KEY],
+          ],
+          2500
+        );
         const agreedSecret =
           setPipe.ok && typeof setPipe.results[1] === 'string'
             ? setPipe.results[1].trim()

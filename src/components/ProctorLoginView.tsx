@@ -116,7 +116,8 @@ export const ProctorLoginView: React.FC<ProctorLoginViewProps> = ({
         return;
       } else if (authRes.networkError) {
         setErrorMsg(
-          'Gagal terhubung ke server CBT untuk verifikasi sesi Proktor. Periksa koneksi internet lalu coba login kembali.'
+          authRes.error ||
+            'Gagal terhubung ke server CBT untuk verifikasi sesi Proktor. Periksa koneksi internet lalu coba login kembali.'
         );
         return;
       } else {

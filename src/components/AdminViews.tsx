@@ -285,7 +285,8 @@ export const AdminLoginView: React.FC<AdminLoginViewProps> = ({
           .toUpperCase();
       } else if (authRes.networkError) {
         setErrorMsg(
-          'Gagal terhubung ke server CBT untuk verifikasi sesi Administrator. Periksa koneksi internet lalu coba login kembali.'
+          authRes.error ||
+            'Gagal terhubung ke server CBT untuk verifikasi sesi Administrator. Periksa koneksi internet lalu coba login kembali.'
         );
         return;
       } else {
