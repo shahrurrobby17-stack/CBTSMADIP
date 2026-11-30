@@ -83,6 +83,7 @@ type AppStage =
 const STORAGE_KEYS = {
   PACKAGES: 'pusmendik_cbt_packages_v1',
   PACKAGES_BACKUP: 'pusmendik_cbt_packages_backup_v1',
+  PACKAGES_META_TS: 'pusmendik_cbt_packages_meta_ts_v1',
   DELETED_PACKAGES: 'pusmendik_cbt_deleted_packages_v1',
   SCHEDULES: 'pusmendik_cbt_schedules_v1',
   SCHEDULES_BACKUP: 'pusmendik_cbt_schedules_backup_v1',
@@ -128,6 +129,7 @@ function safeSetCriticalLocalStorage(key: string, value: string): void {
     try {
       localStorage.removeItem(STORAGE_KEYS.PACKAGES_BACKUP);
       localStorage.removeItem(STORAGE_KEYS.PACKAGES);
+      localStorage.removeItem(STORAGE_KEYS.PACKAGES_META_TS);
       localStorage.setItem(key, value);
     } catch {
       // ignore if browser storage is completely disabled
@@ -1534,6 +1536,7 @@ export default function App() {
   >('vercel-serverless');
   const [ephemeralStorageWarning, setEphemeralStorageWarning] =
     useState<boolean>(false);
+  const [kvQuotaWarning, setKvQuotaWarning] = useState<string>('');
   const [lastSyncedLabel, setLastSyncedLabel] = useState<string>(
     'Tersimpan Otomatis'
   );
@@ -1567,6 +1570,50 @@ export default function App() {
     packagesRef.current = packages;
   }, [packages]);
 
+  const packagesMetaUpdatedAtRef = useRef<number>((() => {
+    try {
+      const rawTs = Number(
+        localStorage.getItem(STORAGE_KEYS.PACKAGES_META_TS) || '0'
+      );
+      return Number.isFinite(rawTs) &&
+        rawTs > 0 &&
+        hasAnyUploadedQuestions(packages)
+        ? rawTs
+        : 0;
+    } catch {
+      return 0;
+    }
+  })());
+
+  const updatePackagesMetaUpdatedAt = useCallback((ts?: number) => {
+    if (
+      typeof ts === 'number' &&
+      Number.isFinite(ts) &&
+      ts > 0 &&
+      hasAnyUploadedQuestions(packagesRef.current)
+    ) {
+      packagesMetaUpdatedAtRef.current = Math.max(
+        packagesMetaUpdatedAtRef.current,
+        ts
+      );
+      try {
+        localStorage.setItem(
+          STORAGE_KEYS.PACKAGES_META_TS,
+          String(packagesMetaUpdatedAtRef.current)
+        );
+      } catch {
+        // ignore
+      }
+    } else if (!hasAnyUploadedQuestions(packagesRef.current)) {
+      packagesMetaUpdatedAtRef.current = 0;
+      try {
+        localStorage.removeItem(STORAGE_KEYS.PACKAGES_META_TS);
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
   const schedulesRef = useRef<AdminScheduleItem[]>(schedules);
   useEffect(() => {
     schedulesRef.current = schedules;
@@ -1590,6 +1637,7 @@ export default function App() {
   const markSyncedSuccess = useCallback(
     (engine: 'vercel-kv' | 'vercel-serverless' | 'local') => {
       setStorageEngine(engine);
+      setKvQuotaWarning('');
       if (engine === 'vercel-kv') {
         setEphemeralStorageWarning(false);
       }
@@ -1662,13 +1710,19 @@ export default function App() {
               );
             }
             markSyncedSuccess(res.engine);
+          } else if (res.quotaExceeded || res.kvError) {
+            const msg =
+              res.error ||
+              'Kuota atau koneksi Database Redis (Upstash) bermasalah saat menyimpan pengaturan.';
+            setKvQuotaWarning(msg);
+            updateParticipantSyncError(msg);
           }
         })
         .finally(() => {
           pendingPushCount.current = Math.max(0, pendingPushCount.current - 1);
         });
     },
-    [broadcastLocalRealtimeUpdate, markSyncedSuccess]
+    [broadcastLocalRealtimeUpdate, markSyncedSuccess, updateParticipantSyncError]
   );
 
   const handleUpdateToken = useCallback(
@@ -1749,6 +1803,12 @@ export default function App() {
               }
             }
             markSyncedSuccess(res.engine);
+          } else if (res.quotaExceeded || res.kvError) {
+            const msg =
+              res.error ||
+              'Kuota atau koneksi Database Redis (Upstash) bermasalah saat menyimpan Token.';
+            setKvQuotaWarning(msg);
+            updateParticipantSyncError(msg);
           }
         })
         .finally(() => {
@@ -1758,6 +1818,7 @@ export default function App() {
     [
       broadcastLocalRealtimeUpdate,
       markSyncedSuccess,
+      updateParticipantSyncError,
       TOKEN_DURATION_SECONDS,
       computeLocalTokenDeadlineMs,
     ]
@@ -1859,6 +1920,10 @@ export default function App() {
   const [timeUsedSeconds, setTimeUsedSeconds] = useState(0);
   const [lastViolationInfo, setLastViolationInfo] =
     useState<ViolationAlertInfo | null>(null);
+  const lastViolationInfoRef = useRef<ViolationAlertInfo | null>(lastViolationInfo);
+  useEffect(() => {
+    lastViolationInfoRef.current = lastViolationInfo;
+  }, [lastViolationInfo]);
 
   // Automatically clear lastViolationInfo when participant is unlocked via Reset Login
   useEffect(() => {
@@ -2288,13 +2353,18 @@ export default function App() {
         pushPackagesToCloud()
           .then((res) => {
             if (res?.ok) {
-              setParticipantSyncError('');
+              updateParticipantSyncError('');
               if (typeof res.updatedAt === 'number') {
                 latestUpdatedAtRef.current = Math.max(
                   latestUpdatedAtRef.current,
                   res.updatedAt
                 );
               }
+              updatePackagesMetaUpdatedAt(
+                typeof res.packagesUpdatedAt === 'number'
+                  ? res.packagesUpdatedAt
+                  : res.updatedAt
+              );
               markSyncedSuccess(res.engine);
             } else {
               const errDetail =
@@ -2302,7 +2372,10 @@ export default function App() {
                   ? 'Sesi login Administrator/Proktor telah berakhir di server (401). Silakan keluar lalu login kembali agar perubahan Bank Soal tersimpan ke server.'
                   : res?.error ||
                     `Gagal menyimpan Bank Soal ke server (Kode ${res?.status || 'jaringan'}). Periksa ukuran gambar/koneksi lalu coba unggah atau simpan ulang.`;
-              setParticipantSyncError(errDetail);
+              if (res?.quotaExceeded || res?.kvError) {
+                setKvQuotaWarning(errDetail);
+              }
+              updateParticipantSyncError(errDetail);
               console.warn('[CBT Packages Sync]', res?.status, errDetail);
             }
           })
@@ -2313,7 +2386,13 @@ export default function App() {
             );
           });
     },
-    [broadcastLocalRealtimeUpdate, filterOutSimulasiTka, markSyncedSuccess]
+    [
+      broadcastLocalRealtimeUpdate,
+      filterOutSimulasiTka,
+      markSyncedSuccess,
+      updatePackagesMetaUpdatedAt,
+      updateParticipantSyncError,
+    ]
   );
 
   const handleUpdateParticipants = useCallback(
@@ -2679,6 +2758,9 @@ export default function App() {
                     : 'Sesi login Administrator/Proktor telah berakhir di server (401). Perubahan status dibatalkan — silakan klik Keluar lalu login kembali, kemudian ubah status di Kelompok Tes lagi.'
                   : res.error ||
                     `Gagal menyimpan perubahan status peserta ke server (Kode ${res.status || 'jaringan'}). Periksa koneksi lalu klik Assign/Unassign ulang.`;
+              if (res.quotaExceeded || res.kvError) {
+                setKvQuotaWarning(errDetail);
+              }
               updateParticipantSyncError(errDetail);
               console.warn('[CBT Participants Sync]', res.status, errDetail);
               if (
@@ -2897,6 +2979,9 @@ export default function App() {
                 ? 'Sesi login Administrator telah berakhir di server (401). Silakan keluar lalu login kembali, kemudian ubah ulang status jadwal ujian.'
                 : res.error ||
                   `Gagal menyimpan perubahan jadwal ujian ke server (Kode ${res.status || 'jaringan'}). Perubahan dibatalkan agar tidak berbeda dengan server — periksa koneksi lalu ulangi.`;
+            if (res.quotaExceeded || res.kvError) {
+              setKvQuotaWarning(errDetail);
+            }
             updateParticipantSyncError(errDetail);
             console.warn('[CBT Schedules Sync]', res.status, errDetail);
           }
@@ -2948,6 +3033,12 @@ export default function App() {
               );
             }
             markSyncedSuccess(res.engine);
+          } else if (res.quotaExceeded || res.kvError) {
+            const msg =
+              res.error ||
+              'Kuota atau koneksi Database Redis (Upstash) bermasalah saat menyimpan daftar Proktor.';
+            setKvQuotaWarning(msg);
+            updateParticipantSyncError(msg);
           }
         })
         .finally(() => {
@@ -2957,7 +3048,7 @@ export default function App() {
           );
         });
     },
-    [markSyncedSuccess]
+    [markSyncedSuccess, updateParticipantSyncError]
   );
 
   const handleUpdateResultsHistory = useCallback(
@@ -3000,6 +3091,12 @@ export default function App() {
               );
             }
             markSyncedSuccess(res.engine);
+          } else if (res.quotaExceeded || res.kvError) {
+            const msg =
+              res.error ||
+              'Kuota atau koneksi Database Redis (Upstash) bermasalah saat menyimpan riwayat hasil.';
+            setKvQuotaWarning(msg);
+            updateParticipantSyncError(msg);
           }
         })
         .finally(() => {
@@ -3009,7 +3106,7 @@ export default function App() {
           );
         });
     },
-    [markSyncedSuccess]
+    [markSyncedSuccess, updateParticipantSyncError]
   );
 
   // Initial Hydration & Background Polling from Vercel Storage (/api/storage)
@@ -3050,14 +3147,58 @@ export default function App() {
       try {
         const roleChangedSinceLastSync =
           currentAuthRole !== lastSyncedAuthRoleRef.current;
+        const isAdminOrProctorRole =
+          currentAuthRole === 'admin' || currentAuthRole === 'proctor';
+        const isStudentRole = currentAuthRole === 'student';
+        const violationHintUser = lastViolationInfoRef.current?.username
+          ? lastViolationInfoRef.current.username.trim().toUpperCase()
+          : '';
+        const localHasCachedQuestions = hasAnyUploadedQuestions(
+          packagesRef.current
+        );
         const res = await fetchVercelStorage({
           since:
             !isForced && !roleChangedSinceLastSync && isHydratedFromCloud.current
               ? latestUpdatedAtRef.current
               : undefined,
           force: isForced || roleChangedSinceLastSync,
+          ...(isAdminOrProctorRole
+            ? {
+                pkgSince:
+                  packagesMetaUpdatedAtRef.current > 0 && localHasCachedQuestions
+                    ? packagesMetaUpdatedAtRef.current
+                    : undefined,
+              }
+            : isStudentRole
+            ? {
+                skipPackages: true,
+                skipResults:
+                  !roleChangedSinceLastSync && isHydratedFromCloud.current,
+              }
+            : {
+                skipPackages: true,
+                skipResults: true,
+                ...(violationHintUser
+                  ? { studentHint: violationHintUser }
+                  : { skipStudents: true }),
+              }),
         });
-        if (!res.ok) return participantsRef.current;
+        if (!res.ok) {
+          if (res.quotaExceeded || res.kvError) {
+            const quotaMsg =
+              res.error ||
+              'Kuota bandwidth/request Database Redis (Upstash) habis atau koneksi bermasalah. Hubungkan database Redis baru di Vercel Marketplace lalu Redeploy.';
+            setKvQuotaWarning(quotaMsg);
+            if (
+              stageRef.current === 'admin_dashboard' ||
+              stageRef.current === 'proctor_dashboard'
+            ) {
+              updateParticipantSyncError(quotaMsg);
+            }
+          }
+          return participantsRef.current;
+        }
+        setKvQuotaWarning('');
         if (
           !isForced &&
           !isStudentStage &&
@@ -3282,6 +3423,11 @@ export default function App() {
             );
             packagesRef.current = mergedPackages;
             setPackages(mergedPackages);
+            updatePackagesMetaUpdatedAt(
+              typeof res.packagesUpdatedAt === 'number'
+                ? res.packagesUpdatedAt
+                : undefined
+            );
 
             const serverNeedsPkgHeal =
               getTotalUploadedQuestionsCount(mergedPackages) >
@@ -3292,11 +3438,12 @@ export default function App() {
                   (mp.questionsUpdatedAt || 0) > (rp?.questionsUpdatedAt || 0)
                 );
               });
-            if (isAdminOrProctorStage && serverNeedsPkgHeal) {
+            if (isAdminOrProctorStage && !res.packagesOmitted && serverNeedsPkgHeal) {
               healPackagesPayload = mergedPackages;
             }
           } else if (
             isAdminOrProctorStage &&
+            !res.packagesOmitted &&
             hasAnyUploadedQuestions(packagesRef.current)
           ) {
             healPackagesPayload = packagesRef.current;
@@ -3696,6 +3843,11 @@ export default function App() {
                       latestUpdatedAtRef.current,
                       pkgRes.updatedAt
                     );
+                    updatePackagesMetaUpdatedAt(
+                      typeof pkgRes.packagesUpdatedAt === 'number'
+                        ? pkgRes.packagesUpdatedAt
+                        : pkgRes.updatedAt
+                    );
                   }
                 }
               }
@@ -3726,7 +3878,11 @@ export default function App() {
       syncInFlightPromiseRef.current = p;
       return p;
     },
-    [filterOutSimulasiTka, updateParticipantSyncError]
+    [
+      filterOutSimulasiTka,
+      updatePackagesMetaUpdatedAt,
+      updateParticipantSyncError,
+    ]
   );
 
   // Stage-aware adaptive polling with random jitter & visibility pause so 131+ students
@@ -3746,10 +3902,10 @@ export default function App() {
           : 25_000 + Math.floor(Math.random() * 10_000); // 25–35s normal login screen
       }
       if (stage === 'confirm_participant') {
-        return 1_500 + Math.floor(Math.random() * 500); // 1.5–2.0s real-time lightweight ?since= check
+        return 4_000 + Math.floor(Math.random() * 1_500); // 4–5.5s lightweight ?since= + SSE real-time
       }
       if (stage === 'confirm_test') {
-        return 2_500 + Math.floor(Math.random() * 500); // 2.5–3.0s
+        return 6_000 + Math.floor(Math.random() * 2_000); // 6–8s lightweight ?since=
       }
       if (stage === 'exam_running') {
         return 75_000 + Math.floor(Math.random() * 30_000); // 75–105s (saves >93% GETs during exam)
@@ -3777,7 +3933,7 @@ export default function App() {
       stage === 'confirm_test'
     ) {
       syncFromVercelCloud({
-        force: stage === 'confirm_participant' || stage === 'confirm_test',
+        force: false,
       }).finally(() => {
         scheduleNext();
       });
@@ -3790,11 +3946,11 @@ export default function App() {
       if (getNextPollDelayMs() === null) return;
       const minGapMs =
         stage === 'confirm_participant' || stage === 'confirm_test'
-          ? 300
+          ? 1_500
           : 5_000;
       if (Date.now() - lastSyncAttemptAtRef.current > minGapMs) {
         syncFromVercelCloud({
-          force: stage === 'confirm_participant' || stage === 'confirm_test',
+          force: false,
         });
       }
     };
@@ -3941,6 +4097,9 @@ export default function App() {
           try {
             const payload = JSON.parse(evt.data);
             if (!payload || typeof payload !== 'object') return;
+            if (payload.kvError && typeof payload.error === 'string' && payload.error) {
+              setKvQuotaWarning(payload.error);
+            }
             if (payload.type === 'storage_updated') {
               applyIncomingRealtimeSchedules(payload);
               syncFromVercelCloud({ force: true });
@@ -4030,7 +4189,18 @@ export default function App() {
         ) {
           setParticipants(sanitizeParticipantRows(res.data.participants));
         }
+        updatePackagesMetaUpdatedAt(
+          typeof res.packagesUpdatedAt === 'number'
+            ? res.packagesUpdatedAt
+            : res.updatedAt
+        );
         markSyncedSuccess(res.engine);
+      } else if (res.quotaExceeded || res.kvError) {
+        const msg =
+          res.error ||
+          'Kuota atau koneksi Database Redis (Upstash) bermasalah saat sinkronisasi manual.';
+        setKvQuotaWarning(msg);
+        updateParticipantSyncError(msg);
       }
     } finally {
       pendingPushCount.current = Math.max(0, pendingPushCount.current - 1);
@@ -6961,7 +7131,22 @@ export default function App() {
     };
     return (
       <ErrorBoundary onResetToLogin={handleExitProctorToLogin}>
-        {participantSyncError && (
+        {kvQuotaWarning && (
+          <div className="bg-rose-600 text-white px-4 py-2.5 text-xs flex items-center justify-between gap-3 shadow-sm">
+            <div className="flex items-center gap-2 font-medium">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>{kvQuotaWarning}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setKvQuotaWarning('')}
+              className="shrink-0 px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 font-bold cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
+        )}
+        {participantSyncError && participantSyncError !== kvQuotaWarning && (
           <div className="fixed bottom-4 right-4 z-[9998] max-w-md bg-rose-600 text-white px-4 py-3 rounded-xl shadow-xl border border-rose-400 flex items-start gap-3 text-xs leading-relaxed">
             <div className="flex-1 font-medium">{participantSyncError}</div>
             <button
@@ -7046,6 +7231,8 @@ export default function App() {
           onClearHistory={() => handleUpdateResultsHistory([])}
           storageEngine={storageEngine}
           ephemeralStorageWarning={ephemeralStorageWarning}
+          kvQuotaWarning={kvQuotaWarning}
+          onDismissKvQuotaWarning={() => setKvQuotaWarning('')}
           lastSyncedLabel={lastSyncedLabel}
           onForceSyncStorage={pushToVercelCloud}
           onPullStorage={pullFromStorageUrl}
@@ -7084,6 +7271,30 @@ export default function App() {
         onExitApp={stage === 'login' ? handleExitApp : undefined}
         compact={stage === 'exam_running'}
       />
+
+      {kvQuotaWarning &&
+        (isAuthScreen ||
+          stage === 'confirm_participant' ||
+          stage === 'confirm_test') && (
+          <div className="max-w-3xl w-full mx-auto px-4 pt-4">
+            <div className="bg-rose-50 border border-rose-300 rounded-xl p-3.5 flex items-start gap-3 text-rose-900 shadow-xs text-xs leading-relaxed">
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="flex-1">
+                <div className="font-bold text-rose-950">
+                  Peringatan Database Server (Upstash Redis)
+                </div>
+                <p className="mt-0.5">{kvQuotaWarning}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setKvQuotaWarning('')}
+                className="shrink-0 px-2 py-0.5 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Stage 1: Login Card (Peserta) */}
       {stage === 'login' && (

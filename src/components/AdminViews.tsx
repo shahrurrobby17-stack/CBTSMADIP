@@ -716,6 +716,8 @@ interface AdminDashboardViewProps {
   onUpdateAdminSettings?: (nextCfg: Record<string, any>) => void;
   storageEngine?: 'vercel-kv' | 'vercel-serverless' | 'local';
   ephemeralStorageWarning?: boolean;
+  kvQuotaWarning?: string;
+  onDismissKvQuotaWarning?: () => void;
   lastSyncedLabel?: string;
   onForceSyncStorage?: () => void;
   onPullStorage?: (
@@ -982,6 +984,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onUpdateAdminSettings,
   storageEngine = 'vercel-serverless',
   ephemeralStorageWarning = false,
+  kvQuotaWarning = '',
+  onDismissKvQuotaWarning,
   lastSyncedLabel = 'Tersimpan Otomatis',
   onForceSyncStorage,
   onPullStorage,
@@ -4574,6 +4578,26 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
         {/* MAIN BODY */}
         <main className="flex-1 p-6 sm:p-7 overflow-y-auto space-y-6">
+          {kvQuotaWarning && (
+            <div className="bg-rose-50 border border-rose-300 rounded-xl p-4 flex items-start gap-3 text-rose-900 shadow-2xs">
+              <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+              <div className="flex-1 text-xs leading-relaxed space-y-1">
+                <div className="font-bold text-rose-950">
+                  Peringatan Koneksi / Kuota Database Redis (Upstash)
+                </div>
+                <p>{kvQuotaWarning}</p>
+              </div>
+              {onDismissKvQuotaWarning && (
+                <button
+                  type="button"
+                  onClick={onDismissKvQuotaWarning}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 text-[11px] font-bold transition-colors cursor-pointer"
+                >
+                  Tutup
+                </button>
+              )}
+            </div>
+          )}
           {ephemeralStorageWarning && storageEngine !== 'vercel-kv' && (
             <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex items-start gap-3 text-amber-900 shadow-2xs">
               <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />

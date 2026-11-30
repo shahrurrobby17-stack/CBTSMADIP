@@ -461,6 +461,10 @@ export const ParticipantConfirmationView: React.FC<ParticipantConfirmationProps>
 
       if (needsSecondaryStorageFetch) {
         const res = await fetchVercelStorage({ force: true });
+        if (!res.ok && (res.quotaExceeded || res.kvError) && res.error) {
+          setError(res.error);
+          return;
+        }
         if (res.ok && res.data) {
           onSyncRemoteData?.({
             packages: res.data.packages,

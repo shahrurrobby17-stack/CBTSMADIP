@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import IORedis from 'ioredis';
 
 type RedisClientInstance = InstanceType<typeof IORedis>;
@@ -975,16 +976,156 @@ async function fetchWithTimeout(
   }
 }
 
+type KvErrorKind =
+  | 'quota_exceeded'
+  | 'readonly'
+  | 'auth'
+  | 'connection'
+  | 'unknown';
+
+interface KvFailureInfo {
+  kind: KvErrorKind;
+  httpStatus?: number;
+  message: string;
+}
+
+interface KvRequestDiagnostics {
+  failure?: KvFailureInfo;
+  secretResolutionFailed?: boolean;
+}
+
+const kvDiagStorage = new AsyncLocalStorage<KvRequestDiagnostics>();
+
+function getCurrentKvDiag(): KvRequestDiagnostics | undefined {
+  return kvDiagStorage.getStore();
+}
+
+function classifyKvError(
+  rawMessage: string,
+  httpStatus?: number
+): KvFailureInfo {
+  const msg = String(rawMessage || '').trim();
+  const lower = msg.toLowerCase();
+  if (
+    httpStatus === 429 ||
+    /max daily|max monthly|max request|bandwidth|limit exceeded|quota|too many requests|rate limit|command limit|daily request|monthly.*limit/i.test(
+      lower
+    )
+  ) {
+    return {
+      kind: 'quota_exceeded',
+      httpStatus,
+      message: msg || 'Upstash Redis quota/bandwidth limit exceeded',
+    };
+  }
+  if (
+    /readonly|read-only|read only|noperm|maxmemory|oom command not allowed/i.test(
+      lower
+    )
+  ) {
+    return {
+      kind: 'readonly',
+      httpStatus,
+      message: msg || 'Redis is read-only or out of memory',
+    };
+  }
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    /wrongpass|noauth|invalid token|unauthorized|forbidden/i.test(lower)
+  ) {
+    return {
+      kind: 'auth',
+      httpStatus,
+      message: msg || 'Redis authentication failed',
+    };
+  }
+  if (
+    /timeout|econnrefused|enotfound|etimedout|fetch failed|abort|socket|connect/i.test(
+      lower
+    )
+  ) {
+    return {
+      kind: 'connection',
+      httpStatus,
+      message: msg || 'Redis connection error',
+    };
+  }
+  return {
+    kind: 'unknown',
+    httpStatus,
+    message: msg || (httpStatus ? `HTTP ${httpStatus}` : 'Redis command error'),
+  };
+}
+
+function recordKvFailure(info: KvFailureInfo): void {
+  const diag = getCurrentKvDiag();
+  if (!diag) return;
+  const priority: Record<KvErrorKind, number> = {
+    quota_exceeded: 5,
+    readonly: 4,
+    auth: 3,
+    connection: 2,
+    unknown: 1,
+  };
+  if (
+    !diag.failure ||
+    priority[info.kind] > priority[diag.failure.kind]
+  ) {
+    diag.failure = info;
+  }
+}
+
+function buildKvErrorPayload(
+  engine: string,
+  failure?: KvFailureInfo,
+  fallbackMessage?: string
+): {
+  status: number;
+  body: Record<string, unknown>;
+} {
+  const kind = failure?.kind || 'unknown';
+  const quotaExceeded = kind === 'quota_exceeded';
+  let userMsg = fallbackMessage || 'Terjadi gangguan pada database Redis (Upstash).';
+  if (quotaExceeded) {
+    userMsg =
+      'Kuota / Bandwidth database Redis (Upstash) telah habis (Limit Exceeded). Buat database Redis baru di Vercel Marketplace, hubungkan ke project, lalu klik Redeploy di Vercel.';
+  } else if (kind === 'readonly') {
+    userMsg =
+      'Database Redis (Upstash) saat ini hanya-baca (Read-Only / penuh). Periksa status Redis di Upstash atau hubungkan database Redis baru lalu Redeploy.';
+  } else if (kind === 'auth') {
+    userMsg =
+      'Kredensial/Token database Redis ditolak (Unauthorized). Periksa Environment Variables Redis di Vercel lalu Redeploy.';
+  } else if (kind === 'connection') {
+    userMsg =
+      'Tidak dapat terhubung ke database Redis (Upstash) karena timeout atau gangguan koneksi server. Silakan coba beberapa saat lagi.';
+  }
+  return {
+    status: quotaExceeded ? 429 : 503,
+    body: {
+      ok: false,
+      engine,
+      kvError: true,
+      kvErrorKind: kind,
+      quotaExceeded,
+      ...(quotaExceeded ? { rateLimited: true } : {}),
+      serverTime: Date.now(),
+      error: userMsg,
+    },
+  };
+}
+
 async function kvPipeline(
   kv: KvConfig,
   commands: unknown[][],
   timeoutMs = 6000
-): Promise<{ ok: boolean; results: unknown[] }> {
+): Promise<{ ok: boolean; results: unknown[]; errorInfo?: KvFailureInfo }> {
   if (kv.kind === 'redis') {
     const runRedisPipeline = async (): Promise<{
       ok: boolean;
       results: unknown[];
       wasCached: boolean;
+      errorInfo?: KvFailureInfo;
     }> => {
       const { client, wasCached } = getRedisClient(kv.url);
       if (client.status === 'wait') {
@@ -1018,17 +1159,25 @@ async function kvPipeline(
         ),
       ]);
       if (!Array.isArray(rawExec)) {
-        return { ok: false, results: [], wasCached };
+        const info = classifyKvError('Redis pipeline returned empty result');
+        return { ok: false, results: [], wasCached, errorInfo: info };
       }
-      let hasError = false;
+      let firstErrInfo: KvFailureInfo | undefined;
       const results = rawExec.map(([err, val]) => {
         if (err) {
-          hasError = true;
+          if (!firstErrInfo) {
+            firstErrInfo = classifyKvError(
+              err instanceof Error ? err.message : String(err)
+            );
+          }
           return undefined;
         }
         return val;
       });
-      return { ok: !hasError, results, wasCached };
+      if (firstErrInfo) {
+        recordKvFailure(firstErrInfo);
+      }
+      return { ok: !firstErrInfo, results, wasCached, errorInfo: firstErrInfo };
     };
 
     const hadCached = Boolean(
@@ -1036,8 +1185,12 @@ async function kvPipeline(
     );
     try {
       const first = await runRedisPipeline();
-      return { ok: first.ok, results: first.results };
-    } catch {
+      return {
+        ok: first.ok,
+        results: first.results,
+        ...(first.errorInfo ? { errorInfo: first.errorInfo } : {}),
+      };
+    } catch (firstErr) {
       const stale = globalThis.__SMADIP_CBT_REDIS_CLIENTS__?.get(kv.url);
       if (stale) {
         try {
@@ -1050,12 +1203,24 @@ async function kvPipeline(
       if (hadCached) {
         try {
           const second = await runRedisPipeline();
-          return { ok: second.ok, results: second.results };
-        } catch {
-          return { ok: false, results: [] };
+          return {
+            ok: second.ok,
+            results: second.results,
+            ...(second.errorInfo ? { errorInfo: second.errorInfo } : {}),
+          };
+        } catch (secondErr) {
+          const info = classifyKvError(
+            secondErr instanceof Error ? secondErr.message : String(secondErr)
+          );
+          recordKvFailure(info);
+          return { ok: false, results: [], errorInfo: info };
         }
       }
-      return { ok: false, results: [] };
+      const info = classifyKvError(
+        firstErr instanceof Error ? firstErr.message : String(firstErr)
+      );
+      recordKvFailure(info);
+      return { ok: false, results: [], errorInfo: info };
     }
   }
 
@@ -1072,21 +1237,52 @@ async function kvPipeline(
       },
       timeoutMs
     );
-    if (!response.ok) return { ok: false, results: [] };
+    if (!response.ok) {
+      const rawErrText = await response.text().catch(() => '');
+      let extractedErr = rawErrText;
+      try {
+        const parsedErr = JSON.parse(rawErrText) as { error?: string };
+        if (parsedErr && typeof parsedErr.error === 'string') {
+          extractedErr = parsedErr.error;
+        }
+      } catch {
+        // ignore JSON parse failure on error body
+      }
+      const info = classifyKvError(extractedErr, response.status);
+      recordKvFailure(info);
+      return { ok: false, results: [], errorInfo: info };
+    }
     const json = (await response.json()) as Array<{
       result?: unknown;
       error?: string;
     }>;
-    if (!Array.isArray(json)) return { ok: false, results: [] };
-    const hasCommandError = json.some(
+    if (!Array.isArray(json)) {
+      const info = classifyKvError('Invalid KV pipeline JSON response');
+      recordKvFailure(info);
+      return { ok: false, results: [], errorInfo: info };
+    }
+    const errEntry = json.find(
       (entry) => entry && typeof entry.error === 'string' && entry.error.trim() !== ''
     );
+    if (errEntry?.error) {
+      const info = classifyKvError(errEntry.error);
+      recordKvFailure(info);
+      return {
+        ok: false,
+        results: json.map((entry) => entry?.result),
+        errorInfo: info,
+      };
+    }
     return {
-      ok: !hasCommandError,
+      ok: true,
       results: json.map((entry) => entry?.result),
     };
-  } catch {
-    return { ok: false, results: [] };
+  } catch (err) {
+    const info = classifyKvError(
+      err instanceof Error ? err.message : String(err)
+    );
+    recordKvFailure(info);
+    return { ok: false, results: [], errorInfo: info };
   }
 }
 
@@ -1179,23 +1375,53 @@ async function readFromVercelKV(
   kv: KvConfig,
   options?: {
     skipPackagesHash?: boolean;
+    skipStudentsHash?: boolean;
+    skipResultsHash?: boolean;
+    onlyStudentSub?: string;
     studentSub?: string;
+    pkgSince?: number;
   }
 ): Promise<Record<string, unknown> | null> {
   const skipPackagesHash = Boolean(options?.skipPackagesHash);
+  const skipStudentsHash = Boolean(options?.skipStudentsHash);
+  const skipResultsHash = Boolean(options?.skipResultsHash);
+  const onlyStudentUpper = options?.onlyStudentSub
+    ? String(options.onlyStudentSub).trim().toUpperCase()
+    : '';
   const studentSubUpper = options?.studentSub
     ? String(options.studentSub).trim().toUpperCase()
     : '';
+  const pkgSince =
+    typeof options?.pkgSince === 'number' && options.pkgSince > 0
+      ? options.pkgSince
+      : 0;
   const needTargetedStudentPackages = !skipPackagesHash && Boolean(studentSubUpper);
+  const deferFullPackagesCheck =
+    !skipPackagesHash && !needTargetedStudentPackages && pkgSince > 0;
+
+  const studentsCmd: unknown[] = onlyStudentUpper
+    ? [
+        'HMGET',
+        STUDENTS_HASH_KEY,
+        onlyStudentUpper,
+        shortenServerUsername(onlyStudentUpper),
+      ]
+    : skipStudentsHash
+    ? ['HLEN', STUDENTS_HASH_KEY]
+    : ['HGETALL', STUDENTS_HASH_KEY];
+
+  const resultsCmd: unknown[] = skipResultsHash
+    ? ['HLEN', RESULTS_HASH_KEY]
+    : ['HGETALL', RESULTS_HASH_KEY];
 
   const pipeCmds: unknown[][] = [
     ['GET', STORAGE_KEY],
-    ['HGETALL', STUDENTS_HASH_KEY],
-    ['HGETALL', RESULTS_HASH_KEY],
+    studentsCmd,
+    resultsCmd,
     ['GET', META_KEY],
     ['GET', SCHEDULES_KEY],
     ['GET', TOKEN_KEY],
-    skipPackagesHash || needTargetedStudentPackages
+    skipPackagesHash || needTargetedStudentPackages || deferFullPackagesCheck
       ? ['HGET', PACKAGES_HASH_KEY, '__meta__']
       : ['HGETALL', PACKAGES_HASH_KEY],
   ];
@@ -1212,20 +1438,61 @@ async function readFromVercelKV(
   let schedulesDoc: Record<string, unknown> | null = null;
   let tokenDoc: Record<string, unknown> | null = null;
   let targetedPkgKeys: string[] = [];
+  let deferredNeedsFullPackages = false;
+  let effectiveSkipPackagesHash = skipPackagesHash;
+  let knownStudentsCount = 0;
+  let knownResultsCount = 0;
+
+  const extractSingleStudentHmget = (rawHmget: unknown) => {
+    const arr = Array.isArray(rawHmget) ? (rawHmget as unknown[]) : [];
+    for (const rawEntry of arr) {
+      const parsed = parseKvJsonValue(rawEntry);
+      if (parsed && typeof parsed === 'object') {
+        const u = String((parsed as any).username || onlyStudentUpper)
+          .trim()
+          .toUpperCase();
+        if (u && !studentHashMap[u]) {
+          studentHashMap[u] = parsed as Record<string, any>;
+        }
+      }
+    }
+  };
 
   if (pipe.ok && pipe.results.length >= 1) {
     baseDoc = parseKvJsonValue(pipe.results[0]);
-    studentHashMap = parseKvHashResult(pipe.results[1]);
-    resultsHashMap = parseKvHashResult(pipe.results[2]);
+    if (onlyStudentUpper) {
+      extractSingleStudentHmget(pipe.results[1]);
+    } else if (skipStudentsHash) {
+      knownStudentsCount = Number(pipe.results[1]) || 0;
+    } else {
+      studentHashMap = parseKvHashResult(pipe.results[1]);
+    }
+    if (skipResultsHash) {
+      knownResultsCount = Number(pipe.results[2]) || 0;
+    } else {
+      resultsHashMap = parseKvHashResult(pipe.results[2]);
+    }
     metaDoc = parseKvJsonValue(pipe.results[3]);
     schedulesDoc = parseKvJsonValue(pipe.results[4]);
     tokenDoc = parseKvJsonValue(pipe.results[5]);
-    if (skipPackagesHash || needTargetedStudentPackages) {
+    if (
+      skipPackagesHash ||
+      needTargetedStudentPackages ||
+      deferFullPackagesCheck
+    ) {
       const metaPkg = parseKvJsonValue(pipe.results[6]);
       if (metaPkg) {
         packagesHashMap.__meta__ = metaPkg as Record<string, any>;
       }
-      if (needTargetedStudentPackages && Array.isArray(pipe.results[7])) {
+      if (deferFullPackagesCheck) {
+        const remotePkgTs =
+          typeof metaPkg?.updatedAt === 'number' ? metaPkg.updatedAt : 0;
+        if (remotePkgTs > 0 && remotePkgTs === pkgSince) {
+          effectiveSkipPackagesHash = true;
+        } else {
+          deferredNeedsFullPackages = true;
+        }
+      } else if (needTargetedStudentPackages && Array.isArray(pipe.results[7])) {
         targetedPkgKeys = (pipe.results[7] as unknown[])
           .map((k) => String(k ?? '').trim())
           .filter((k) => Boolean(k) && k !== '__meta__');
@@ -1239,14 +1506,14 @@ async function readFromVercelKV(
     const [baseRes, studentsRes, resultsRes, metaSchedTokRes, pkgKeysRes] =
       await Promise.all([
         kvPipeline(kv, [['GET', STORAGE_KEY]]),
-        kvPipeline(kv, [['HGETALL', STUDENTS_HASH_KEY]]),
-        kvPipeline(kv, [['HGETALL', RESULTS_HASH_KEY]]),
+        kvPipeline(kv, [studentsCmd]),
+        kvPipeline(kv, [resultsCmd]),
         kvPipeline(kv, [
           ['GET', META_KEY],
           ['GET', SCHEDULES_KEY],
           ['GET', TOKEN_KEY],
         ]),
-        skipPackagesHash
+        skipPackagesHash || deferFullPackagesCheck
           ? kvPipeline(kv, [['HGET', PACKAGES_HASH_KEY, '__meta__']])
           : kvPipeline(kv, [['HKEYS', PACKAGES_HASH_KEY]]),
       ]);
@@ -1268,17 +1535,32 @@ async function readFromVercelKV(
         if (response.ok) {
           const json = (await response.json()) as { result?: unknown };
           baseDoc = parseKvJsonValue(json?.result);
+        } else {
+          const errTxt = await response.text().catch(() => '');
+          recordKvFailure(classifyKvError(errTxt, response.status));
         }
-      } catch {
-        // ignore and continue hydrating isolated keys
+      } catch (err) {
+        recordKvFailure(
+          classifyKvError(err instanceof Error ? err.message : String(err))
+        );
       }
     }
 
     if (studentsRes.ok) {
-      studentHashMap = parseKvHashResult(studentsRes.results[0]);
+      if (onlyStudentUpper) {
+        extractSingleStudentHmget(studentsRes.results[0]);
+      } else if (skipStudentsHash) {
+        knownStudentsCount = Number(studentsRes.results[0]) || 0;
+      } else {
+        studentHashMap = parseKvHashResult(studentsRes.results[0]);
+      }
     }
     if (resultsRes.ok) {
-      resultsHashMap = parseKvHashResult(resultsRes.results[0]);
+      if (skipResultsHash) {
+        knownResultsCount = Number(resultsRes.results[0]) || 0;
+      } else {
+        resultsHashMap = parseKvHashResult(resultsRes.results[0]);
+      }
     }
     if (metaSchedTokRes.ok) {
       metaDoc = parseKvJsonValue(metaSchedTokRes.results[0]);
@@ -1291,6 +1573,20 @@ async function readFromVercelKV(
         if (metaPkg) {
           packagesHashMap.__meta__ = metaPkg as Record<string, any>;
         }
+      }
+    } else if (deferFullPackagesCheck) {
+      const metaPkg = pkgKeysRes.ok
+        ? parseKvJsonValue(pkgKeysRes.results[0])
+        : null;
+      if (metaPkg) {
+        packagesHashMap.__meta__ = metaPkg as Record<string, any>;
+      }
+      const remotePkgTs =
+        typeof metaPkg?.updatedAt === 'number' ? metaPkg.updatedAt : 0;
+      if (remotePkgTs > 0 && remotePkgTs === pkgSince) {
+        effectiveSkipPackagesHash = true;
+      } else {
+        deferredNeedsFullPackages = true;
       }
     } else if (needTargetedStudentPackages) {
       if (pkgKeysRes.ok && Array.isArray(pkgKeysRes.results[0])) {
@@ -1344,8 +1640,46 @@ async function readFromVercelKV(
     }
   }
 
+  // If pkgSince did not match remote packagesUpdatedAt, fetch full packages now in safe chunks
+  if (deferredNeedsFullPackages) {
+    const pkgKeysRes = await kvPipeline(kv, [['HKEYS', PACKAGES_HASH_KEY]]);
+    if (pkgKeysRes.ok && Array.isArray(pkgKeysRes.results[0])) {
+      const pkgKeys = (pkgKeysRes.results[0] as unknown[])
+        .map((k) => String(k ?? '').trim())
+        .filter((k) => Boolean(k) && k !== '__meta__');
+      const chunkSize = 3;
+      for (let i = 0; i < pkgKeys.length; i += chunkSize) {
+        const batchKeys = pkgKeys.slice(i, i + chunkSize);
+        const hmgetRes = await kvPipeline(kv, [
+          ['HMGET', PACKAGES_HASH_KEY, ...batchKeys],
+        ]);
+        if (hmgetRes.ok && Array.isArray(hmgetRes.results[0])) {
+          const vals = hmgetRes.results[0] as unknown[];
+          batchKeys.forEach((k, idx) => {
+            const parsed = parseKvJsonValue(vals[idx]);
+            if (parsed) {
+              packagesHashMap[k] = parsed as Record<string, any>;
+            }
+          });
+        } else {
+          for (const singleKey of batchKeys) {
+            const hgetRes = await kvPipeline(kv, [
+              ['HGET', PACKAGES_HASH_KEY, singleKey],
+            ]);
+            if (hgetRes.ok) {
+              const parsed = parseKvJsonValue(hgetRes.results[0]);
+              if (parsed) {
+                packagesHashMap[singleKey] = parsed as Record<string, any>;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // If targeted student read is active, fetch ONLY packages matching the student's active schedules / draftPackageId
-  if (needTargetedStudentPackages && targetedPkgKeys.length > 0) {
+  if (!effectiveSkipPackagesHash && needTargetedStudentPackages && targetedPkgKeys.length > 0) {
     const basePkgsList = Array.isArray(baseDoc?.packages)
       ? (baseDoc!.packages as Record<string, any>[])
       : [];
@@ -1461,6 +1795,9 @@ async function readFromVercelKV(
     hashStudentRows.length === 0 &&
     hashResultRows.length === 0 &&
     hashPackageRows.length === 0 &&
+    knownStudentsCount === 0 &&
+    knownResultsCount === 0 &&
+    !packagesMeta &&
     !schedulesDoc &&
     !tokenDoc
   ) {
@@ -1468,6 +1805,19 @@ async function readFromVercelKV(
   }
 
   const doc: Record<string, unknown> = baseDoc ? { ...baseDoc } : {};
+  if (effectiveSkipPackagesHash) {
+    doc.__packagesOmitted = true;
+  }
+  if (skipResultsHash) {
+    doc.__resultsOmitted = true;
+  }
+  if (
+    packagesMeta &&
+    typeof packagesMeta.updatedAt === 'number' &&
+    packagesMeta.updatedAt > 0
+  ) {
+    doc.__packagesMetaUpdatedAt = packagesMeta.updatedAt;
+  }
 
   // Merge sharded PACKAGES_HASH_KEY (authoritative per-package storage that bypasses single-key size limits)
   if (packagesMeta && Array.isArray(packagesMeta.deletedPackageIds)) {
@@ -1491,7 +1841,7 @@ async function readFromVercelKV(
     ? (doc.packages as Record<string, any>[])
     : [];
   if (
-    !skipPackagesHash &&
+    !effectiveSkipPackagesHash &&
     (hashPackageRows.length > 0 || (packagesMeta && Array.isArray(packagesMeta.packageIds)))
   ) {
     const hashPkgById = new Map<string, Record<string, any>>();
@@ -1631,7 +1981,9 @@ async function readFromVercelKV(
   const baseParticipants = Array.isArray(doc.participants)
     ? (doc.participants as Record<string, any>[])
     : [];
-  if (hashStudentRows.length > 0 || baseParticipants.length > 0) {
+  if (skipStudentsHash && baseDoc?.studentsSharded) {
+    delete doc.participants;
+  } else if (hashStudentRows.length > 0 || baseParticipants.length > 0) {
     const combinedByUser = new Map<string, Record<string, any>>();
     const extraNoUser: Record<string, any>[] = [];
 
@@ -1681,7 +2033,9 @@ async function readFromVercelKV(
   const baseResults = Array.isArray(doc.resultsHistory)
     ? (doc.resultsHistory as Record<string, any>[])
     : [];
-  if (hashResultRows.length > 0 || baseResults.length > 0) {
+  if (skipResultsHash && baseDoc?.resultsSharded) {
+    delete doc.resultsHistory;
+  } else if (hashResultRows.length > 0 || baseResults.length > 0) {
     doc.resultsHistory = dedupeServerResultsHistory([
       ...hashResultRows,
       ...baseResults,
@@ -1954,64 +2308,122 @@ async function writeToVercelKV(
 
     const shouldSyncPackages = Boolean(options?.syncPackagesHash);
     let packagesHashOk = true;
+    let packagesMetaTsWritten = 0;
     if (shouldSyncPackages && Array.isArray(payload.packages)) {
       packagesHashOk = await syncPackagesToHash(options?.changedPackageIds);
+      if (packagesHashOk) {
+        packagesMetaTsWritten = nowTs;
+      }
     }
 
-    // 2. Write main STORAGE_KEY document + META_KEY separately.
-    //    If full STORAGE_KEY exceeds KV size limits due to embedded images across many subjects,
-    //    ensure PACKAGES_HASH_KEY holds the full packages and write a lightweight slimmed STORAGE_KEY
-    //    so adminSettings, proctors, schedules, and metadata always persist safely.
+    // 2. Always keep STORAGE_KEY lightweight (~10–25 KB instead of ~4 MB):
+    //    - Full question packages live in PACKAGES_HASH_KEY
+    //    - Participants live in STUDENTS_HASH_KEY
+    //    - Results live in RESULTS_HASH_KEY
+    //    so EVERY GET STORAGE_KEY (login, SSE, student confirm polling, admin/proctor sync) saves >95% bandwidth.
+    let packagesMirroredOk = shouldSyncPackages && packagesHashOk;
+    if (
+      !packagesMirroredOk &&
+      Array.isArray(payload.packages) &&
+      payload.packages.length > 0
+    ) {
+      const hexistsPipe = await kvPipeline(kv, [
+        ['HEXISTS', PACKAGES_HASH_KEY, '__meta__'],
+      ]);
+      const metaExists = hexistsPipe.ok && Number(hexistsPipe.results[0]) === 1;
+      if (metaExists) {
+        packagesMirroredOk = true;
+      } else {
+        packagesMirroredOk = await syncPackagesToHash();
+      }
+    }
+
+    const studentsMirroredOk = Boolean(
+      (shouldSyncStudents && studentsHashOk) ||
+        (!shouldSyncStudents && payload.studentsSharded)
+    );
+    const resultsMirroredOk = Boolean(
+      (shouldSyncResults && resultsHashOk) ||
+        (options?.clearResultsHash && resultsHashOk) ||
+        (!shouldSyncResults && payload.resultsSharded)
+    );
+
+    const slimPayload: Record<string, unknown> = { ...payload };
+    delete slimPayload.__packagesOmitted;
+    delete slimPayload.__resultsOmitted;
+    delete slimPayload.__packagesMetaUpdatedAt;
+    if (packagesMetaTsWritten > 0) {
+      slimPayload.packagesUpdatedAt = packagesMetaTsWritten;
+    }
+    if (packagesMirroredOk && Array.isArray(payload.packages)) {
+      slimPayload.packages = (payload.packages as Record<string, any>[]).map(
+        (pkg) =>
+          pkg && typeof pkg === 'object'
+            ? {
+                ...pkg,
+                questionCount: Array.isArray(pkg.questions)
+                  ? pkg.questions.filter(
+                      (q: any) =>
+                        q &&
+                        typeof q === 'object' &&
+                        !String(q.id || '').startsWith('q_demo_')
+                    ).length
+                  : typeof pkg.questionCount === 'number'
+                  ? pkg.questionCount
+                  : 0,
+                questions: [],
+              }
+            : pkg
+      );
+    }
+    if (studentsMirroredOk) {
+      slimPayload.participants = [];
+      slimPayload.studentsSharded = true;
+    }
+    if (resultsMirroredOk) {
+      slimPayload.resultsHistory = [];
+      slimPayload.resultsSharded = true;
+    }
+
     let baseDocOk = false;
-    const serializedFullPayload = JSON.stringify(payload);
+    const serializedSlimPayload = JSON.stringify(slimPayload);
     const MAX_SINGLE_KEY_BYTES = 2_500_000;
 
-    if (serializedFullPayload.length <= MAX_SINGLE_KEY_BYTES) {
+    if (serializedSlimPayload.length <= MAX_SINGLE_KEY_BYTES) {
       const basePipe = await kvPipeline(kv, [
-        ['SET', STORAGE_KEY, serializedFullPayload],
+        ['SET', STORAGE_KEY, serializedSlimPayload],
         ['SET', META_KEY, JSON.stringify({ updatedAt: nowTs })],
       ]);
       if (basePipe.ok) {
         baseDocOk = true;
       } else if (kv.kind === 'rest') {
-        const response = await fetchWithTimeout(
-          `${kv.url}/set/${encodeURIComponent(STORAGE_KEY)}`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${kv.token}`,
-              'Content-Type': 'application/json',
+        try {
+          const response = await fetchWithTimeout(
+            `${kv.url}/set/${encodeURIComponent(STORAGE_KEY)}`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${kv.token}`,
+                'Content-Type': 'application/json',
+              },
+              body: serializedSlimPayload,
             },
-            body: serializedFullPayload,
-          },
-          8000
-        );
-        baseDocOk = response.ok;
-        if (baseDocOk) {
-          await kvPipeline(kv, [
-            ['SET', META_KEY, JSON.stringify({ updatedAt: nowTs })],
-          ]);
+            8000
+          );
+          baseDocOk = response.ok;
+          if (!response.ok) {
+            const errTxt = await response.text().catch(() => '');
+            recordKvFailure(classifyKvError(errTxt, response.status));
+          } else {
+            await kvPipeline(kv, [
+              ['SET', META_KEY, JSON.stringify({ updatedAt: nowTs })],
+            ]);
+          }
+        } catch (err) {
+          recordKvFailure(
+            classifyKvError(err instanceof Error ? err.message : String(err))
+          );
         }
-      }
-    }
-
-    if (!baseDocOk && Array.isArray(payload.packages) && payload.packages.length > 0) {
-      // Ensure all packages are safely mirrored in PACKAGES_HASH_KEY before slimming STORAGE_KEY
-      const mirrorOk = shouldSyncPackages
-        ? packagesHashOk
-        : await syncPackagesToHash();
-      if (mirrorOk) {
-        const slimPayload: Record<string, unknown> = {
-          ...payload,
-          packages: (payload.packages as Record<string, any>[]).map((pkg) =>
-            pkg && typeof pkg === 'object' ? { ...pkg, questions: [] } : pkg
-          ),
-        };
-        const slimPipe = await kvPipeline(kv, [
-          ['SET', STORAGE_KEY, JSON.stringify(slimPayload)],
-          ['SET', META_KEY, JSON.stringify({ updatedAt: nowTs })],
-        ]);
-        baseDocOk = slimPipe.ok;
       }
     }
 
@@ -3313,7 +3725,11 @@ async function resolveSessionSigningSecret(
         // retry
       }
     }
-    // KV is configured but failed across retries: return ephemeral secret WITHOUT caching into globalThis
+    // KV is configured but failed across retries: mark diagnostics and return ephemeral secret WITHOUT caching into globalThis
+    const diag = getCurrentKvDiag();
+    if (diag) {
+      diag.secretResolutionFailed = true;
+    }
     return crypto.randomBytes(32).toString('hex');
   }
 
@@ -4649,6 +5065,8 @@ function broadcastServerRealtimeEvent(payload: Record<string, unknown>): void {
 }
 
 export default async function handler(req: any, res: any) {
+  const kvDiag: KvRequestDiagnostics = {};
+  return kvDiagStorage.run(kvDiag, async () => {
   applyCorsHeaders(req, res);
 
   if (req.method === 'OPTIONS') {
@@ -4675,8 +5093,13 @@ export default async function handler(req: any, res: any) {
       }
 
       const streamDoc =
-        (kv ? await readFromVercelKV(kv, { skipPackagesHash: true }) : null) ||
-        readFromFileOrMemory();
+        (kv
+          ? await readFromVercelKV(kv, {
+              skipPackagesHash: true,
+              skipStudentsHash: true,
+              skipResultsHash: true,
+            })
+          : null) || readFromFileOrMemory();
       const initPayload = {
         type: 'connected',
         serverTime: Date.now(),
@@ -4699,6 +5122,13 @@ export default async function handler(req: any, res: any) {
         deletedPackageIds: Array.isArray(streamDoc?.deletedPackageIds)
           ? streamDoc!.deletedPackageIds
           : undefined,
+        ...(kv && !streamDoc && kvDiag.failure
+          ? {
+              kvError: true,
+              quotaExceeded: kvDiag.failure.kind === 'quota_exceeded',
+              error: buildKvErrorPayload(engine, kvDiag.failure).body.error,
+            }
+          : {}),
       };
       res.write(`data: ${JSON.stringify(initPayload)}\n\n`);
 
@@ -4732,15 +5162,40 @@ export default async function handler(req: any, res: any) {
     }
 
     let sinceParam = 0;
+    let pkgSinceParam = 0;
+    let skipPackagesParam = false;
+    let skipResultsParam = false;
+    let skipStudentsParam = false;
+    let studentHintParam = '';
     try {
-      const rawSince =
-        req.query?.since ??
-        (typeof req.url === 'string' && req.url.includes('since=')
-          ? new URL(req.url, 'http://localhost').searchParams.get('since')
-          : undefined);
+      const parsedUrl =
+        typeof req.url === 'string'
+          ? new URL(req.url, 'http://localhost')
+          : null;
+      const rawSince = req.query?.since ?? parsedUrl?.searchParams.get('since');
       const parsedSince = Number(rawSince);
       if (Number.isFinite(parsedSince) && parsedSince > 0) {
         sinceParam = parsedSince;
+      }
+      const rawPkgSince =
+        req.query?.pkgSince ?? parsedUrl?.searchParams.get('pkgSince');
+      const parsedPkgSince = Number(rawPkgSince);
+      if (Number.isFinite(parsedPkgSince) && parsedPkgSince > 0) {
+        pkgSinceParam = parsedPkgSince;
+      }
+      const rawSkipPkg =
+        req.query?.skipPackages ?? parsedUrl?.searchParams.get('skipPackages');
+      skipPackagesParam = rawSkipPkg === '1' || rawSkipPkg === 'true';
+      const rawSkipRes =
+        req.query?.skipResults ?? parsedUrl?.searchParams.get('skipResults');
+      skipResultsParam = rawSkipRes === '1' || rawSkipRes === 'true';
+      const rawSkipStu =
+        req.query?.skipStudents ?? parsedUrl?.searchParams.get('skipStudents');
+      skipStudentsParam = rawSkipStu === '1' || rawSkipStu === 'true';
+      const rawHint =
+        req.query?.studentHint ?? parsedUrl?.searchParams.get('studentHint');
+      if (typeof rawHint === 'string' && rawHint.trim()) {
+        studentHintParam = rawHint.trim().toUpperCase().slice(0, 64);
       }
     } catch {
       sinceParam = 0;
@@ -4752,9 +5207,13 @@ export default async function handler(req: any, res: any) {
     const ephemeralStorageWarning =
       session?.role === 'admin' && isEphemeralServerless ? true : undefined;
 
-    // Fast lightweight check on meta timestamp before reading full payload
+    // Fast lightweight check on meta timestamp before reading payload
     if (kv && sinceParam > 0) {
       const metaUpdatedAt = await readMetaUpdatedAtFromKV(kv);
+      if (kvDiag.failure && metaUpdatedAt === 0) {
+        const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+        return res.status(errPayload.status).json(errPayload.body);
+      }
       if (metaUpdatedAt > 0 && metaUpdatedAt === sinceParam) {
         return res.status(200).json({
           ok: true,
@@ -4762,6 +5221,7 @@ export default async function handler(req: any, res: any) {
           serverTime: Date.now(),
           updatedAt: metaUpdatedAt,
           unchanged: true,
+          ...(ephemeralStorageWarning ? { ephemeralStorageWarning } : {}),
           data: null,
         });
       }
@@ -4769,14 +5229,38 @@ export default async function handler(req: any, res: any) {
 
     let data: Record<string, unknown> | null = null;
     if (kv) {
-      data = await readFromVercelKV(
-        kv,
-        session?.role === 'student'
-          ? { studentSub: session.sub }
-          : undefined
-      );
+      const isStudentSession = session?.role === 'student' && Boolean(session.sub);
+      const isAdminOrProctorSession =
+        session?.role === 'admin' || session?.role === 'proctor';
+      data = await readFromVercelKV(kv, {
+        ...(isAdminOrProctorSession
+          ? {
+              skipPackagesHash: skipPackagesParam,
+              pkgSince: pkgSinceParam,
+              skipResultsHash: skipResultsParam,
+            }
+          : isStudentSession
+          ? {
+              studentSub: session!.sub,
+              onlyStudentSub: session!.sub,
+              skipPackagesHash: skipPackagesParam,
+              skipResultsHash: skipResultsParam,
+            }
+          : {
+              // Unauthenticated callers (login screens) NEVER receive questions or resultsHistory
+              skipPackagesHash: true,
+              skipResultsHash: true,
+              ...(studentHintParam
+                ? { onlyStudentSub: studentHintParam }
+                : { skipStudentsHash: skipStudentsParam }),
+            }),
+      });
+      if (!data && kvDiag.failure) {
+        const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+        return res.status(errPayload.status).json(errPayload.body);
+      }
     }
-    if (!data) {
+    if (!kv) {
       data = readFromFileOrMemory();
     }
 
@@ -4797,7 +5281,19 @@ export default async function handler(req: any, res: any) {
       });
     }
 
+    const packagesOmitted = Boolean(data?.__packagesOmitted);
+    const resultsOmitted = Boolean(data?.__resultsOmitted);
+    const packagesUpdatedAt =
+      typeof data?.__packagesMetaUpdatedAt === 'number'
+        ? (data.__packagesMetaUpdatedAt as number)
+        : typeof data?.packagesUpdatedAt === 'number'
+        ? (data.packagesUpdatedAt as number)
+        : undefined;
+
     if (data) {
+      delete data.__packagesOmitted;
+      delete data.__resultsOmitted;
+      delete data.__packagesMetaUpdatedAt;
       const sanitizedCfg =
         data.adminSettings && typeof data.adminSettings === 'object'
           ? sanitizeServerAdminSettings(
@@ -4905,6 +5401,11 @@ export default async function handler(req: any, res: any) {
       serverTime: Date.now(),
       updatedAt:
         typeof data?.updatedAt === 'number' ? data.updatedAt : undefined,
+      ...(packagesOmitted ? { packagesOmitted: true } : {}),
+      ...(resultsOmitted ? { resultsOmitted: true } : {}),
+      ...(typeof packagesUpdatedAt === 'number' && packagesUpdatedAt > 0
+        ? { packagesUpdatedAt }
+        : {}),
       ...(ephemeralStorageWarning ? { ephemeralStorageWarning } : {}),
       data: safeData || null,
     });
@@ -5473,12 +5974,27 @@ export default async function handler(req: any, res: any) {
           });
         }
 
+        if (kv && kvDiag.secretResolutionFailed && kvDiag.failure) {
+          const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+          return res.status(errPayload.status).json(errPayload.body);
+        }
+
         let existing: Record<string, any> = {};
         if (role !== 'student') {
           existing =
-            (kv ? await readFromVercelKV(kv, { skipPackagesHash: true }) : null) ||
-            readFromFileOrMemory() ||
+            (kv
+              ? await readFromVercelKV(kv, {
+                  skipPackagesHash: true,
+                  skipStudentsHash: true,
+                  skipResultsHash: true,
+                })
+              : null) ||
+            (!kv ? readFromFileOrMemory() : null) ||
             {};
+          if (kv && kvDiag.failure && Object.keys(existing).length === 0) {
+            const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+            return res.status(errPayload.status).json(errPayload.body);
+          }
         }
 
         if (role === 'admin') {
@@ -5729,8 +6245,16 @@ export default async function handler(req: any, res: any) {
               (kv
                 ? await readFromVercelKV(kv, { skipPackagesHash: true })
                 : null) ||
-              readFromFileOrMemory() ||
+              (!kv ? readFromFileOrMemory() : null) ||
               {};
+            if (
+              kv &&
+              kvDiag.failure &&
+              Object.keys(studentExistingDoc).length === 0
+            ) {
+              const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+              return res.status(errPayload.status).json(errPayload.body);
+            }
             participantsList = Array.isArray(studentExistingDoc.participants)
               ? sanitizeParticipantsList(studentExistingDoc.participants)
               : [];
@@ -5912,6 +6436,10 @@ export default async function handler(req: any, res: any) {
               nonceWrite = await kvPipeline(kv, nonceWriteCmd);
             }
             if (!nonceWrite.ok) {
+              if (kvDiag.failure) {
+                const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+                return res.status(errPayload.status).json(errPayload.body);
+              }
               return res.status(503).json({
                 ok: false,
                 error:
@@ -6013,9 +6541,19 @@ export default async function handler(req: any, res: any) {
         }
 
         const existing =
-          (kv ? await readFromVercelKV(kv, { studentSub: reqUsername }) : null) ||
-          readFromFileOrMemory() ||
+          (kv
+            ? await readFromVercelKV(kv, {
+                studentSub: reqUsername,
+                onlyStudentSub: reqUsername,
+                skipResultsHash: true,
+              })
+            : null) ||
+          (!kv ? readFromFileOrMemory() : null) ||
           {};
+        if (kv && kvDiag.failure && Object.keys(existing).length === 0) {
+          const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+          return res.status(errPayload.status).json(errPayload.body);
+        }
         const participantsList = Array.isArray(existing.participants)
           ? sanitizeParticipantsList(existing.participants)
           : [];
@@ -7510,8 +8048,13 @@ export default async function handler(req: any, res: any) {
         const resetResult = await enqueueSerializedWrite(() =>
           withKvDistributedLock(kv, async () => {
             const existing =
-              (kv ? await readFromVercelKV(kv, { skipPackagesHash: true }) : null) ||
-              readFromFileOrMemory() ||
+              (kv
+                ? await readFromVercelKV(kv, {
+                    skipPackagesHash: true,
+                    skipResultsHash: true,
+                  })
+                : null) ||
+              (!kv ? readFromFileOrMemory() : null) ||
               {};
             const existingParticipants = Array.isArray(existing.participants)
               ? sanitizeParticipantsList(existing.participants)
@@ -7570,6 +8113,10 @@ export default async function handler(req: any, res: any) {
 
       // Enforce authenticated session for all storage write mutations
       if (!session) {
+        if (kv && kvDiag.failure) {
+          const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+          return res.status(errPayload.status).json(errPayload.body);
+        }
         const missingServerlessSecret = Boolean(
           !kv &&
             !(process.env.CBT_SESSION_SECRET || '').trim() &&
@@ -7713,11 +8260,33 @@ export default async function handler(req: any, res: any) {
         }
       }
 
+      const bodyMutatesPackages =
+        body.packages !== undefined ||
+        body.packagePatch !== undefined ||
+        body.packageQuestionAppend !== undefined ||
+        (Array.isArray(body.deletedPackageIds) &&
+          body.deletedPackageIds.length > 0);
+      const bodyMutatesParticipants =
+        body.participants !== undefined ||
+        body.participantPatch !== undefined ||
+        (Array.isArray(body.deletedParticipantIds) &&
+          body.deletedParticipantIds.length > 0);
+      const bodyMutatesResults =
+        body.resultsHistory !== undefined ||
+        body.resultAppend !== undefined ||
+        (typeof body.resultsClearedAt === 'number' && body.resultsClearedAt > 0);
+
       const result = await enqueueSerializedWrite(() =>
         withKvDistributedLock(kv, async () => {
           const existing =
-            (kv ? await readFromVercelKV(kv) : null) ||
-            readFromFileOrMemory() ||
+            (kv
+              ? await readFromVercelKV(kv, {
+                  skipPackagesHash: !bodyMutatesPackages,
+                  skipStudentsHash: !bodyMutatesParticipants,
+                  skipResultsHash: !bodyMutatesResults,
+                })
+              : null) ||
+            (!kv ? readFromFileOrMemory() : null) ||
             {};
 
         // Ignore writes from stale un-refreshed browser tabs running older bundle versions
@@ -8374,7 +8943,31 @@ export default async function handler(req: any, res: any) {
         updatedAt: Date.now(),
       };
 
-        writeToFileAndMemory(merged);
+        if (!kv) {
+          writeToFileAndMemory(merged);
+        } else {
+          // Keep warm memory store coherent without overwriting skipped fields with empty/omitted data
+          const prevMem = globalThis.__SMADIP_CBT_MEM_STORE__;
+          writeToFileAndMemory({
+            ...(prevMem && typeof prevMem === 'object' ? prevMem : {}),
+            ...merged,
+            ...(bodyMutatesPackages
+              ? {}
+              : prevMem && Array.isArray((prevMem as any).packages)
+              ? { packages: (prevMem as any).packages }
+              : {}),
+            ...(bodyMutatesParticipants
+              ? {}
+              : prevMem && Array.isArray((prevMem as any).participants)
+              ? { participants: (prevMem as any).participants }
+              : {}),
+            ...(bodyMutatesResults
+              ? {}
+              : prevMem && Array.isArray((prevMem as any).resultsHistory)
+              ? { resultsHistory: (prevMem as any).resultsHistory }
+              : {}),
+          });
+        }
         let kvWriteOk = true;
         if (kv) {
           kvWriteOk = await writeToVercelKV(kv, merged, {
@@ -8408,15 +9001,44 @@ export default async function handler(req: any, res: any) {
           });
         }
 
+        const respDoc: Record<string, unknown> = { ...merged };
+        delete respDoc.__packagesOmitted;
+        delete respDoc.__resultsOmitted;
+        delete respDoc.__packagesMetaUpdatedAt;
+        if (!bodyMutatesParticipants && existing.studentsSharded) {
+          delete respDoc.participants;
+        }
+        if (!bodyMutatesResults && existing.resultsSharded) {
+          delete respDoc.resultsHistory;
+        }
+        // Never echo megabytes of question images back in normal POST responses
+        if (Array.isArray(respDoc.packages)) {
+          respDoc.packages = (respDoc.packages as Record<string, any>[]).map(
+            (pkg) =>
+              pkg && typeof pkg === 'object' ? { ...pkg, questions: [] } : pkg
+          );
+        }
+
         return {
           kvWriteOk,
           updatedAt: merged.updatedAt,
-          data: merged,
+          packagesUpdatedAt: hasPackagesMutation
+            ? (merged.updatedAt as number)
+            : typeof merged.__packagesMetaUpdatedAt === 'number'
+            ? (merged.__packagesMetaUpdatedAt as number)
+            : typeof merged.packagesUpdatedAt === 'number'
+            ? (merged.packagesUpdatedAt as number)
+            : undefined,
+          data: respDoc,
         };
         })
       );
 
       if (result && (result as { kvWriteOk?: boolean }).kvWriteOk === false) {
+        if (kvDiag.failure) {
+          const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+          return res.status(errPayload.status).json(errPayload.body);
+        }
         return res.status(503).json({
           ok: false,
           engine,
@@ -8431,6 +9053,11 @@ export default async function handler(req: any, res: any) {
         engine,
         serverTime: Date.now(),
         updatedAt: result.updatedAt,
+        packagesOmitted: true,
+        ...(typeof (result as any).packagesUpdatedAt === 'number' &&
+        (result as any).packagesUpdatedAt > 0
+          ? { packagesUpdatedAt: (result as any).packagesUpdatedAt }
+          : {}),
         data: redactStorageForRole(
           (result.data as Record<string, unknown>) || null,
           session
@@ -8438,6 +9065,10 @@ export default async function handler(req: any, res: any) {
       });
     } catch (err) {
       if (err instanceof KvLockBusyError) {
+        if (kvDiag.failure) {
+          const errPayload = buildKvErrorPayload(engine, kvDiag.failure);
+          return res.status(errPayload.status).json(errPayload.body);
+        }
         return res.status(503).json({
           ok: false,
           engine,
@@ -8455,4 +9086,5 @@ export default async function handler(req: any, res: any) {
   }
 
   return res.status(405).json({ ok: false, error: 'Method not allowed' });
+  });
 }

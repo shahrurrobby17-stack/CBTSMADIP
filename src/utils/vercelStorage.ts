@@ -50,7 +50,13 @@ export interface VercelStorageResponse {
   savedOnServer?: boolean;
   updatedAt?: number;
   unchanged?: boolean;
+  packagesOmitted?: boolean;
+  resultsOmitted?: boolean;
+  packagesUpdatedAt?: number;
   rateLimited?: boolean;
+  quotaExceeded?: boolean;
+  kvError?: boolean;
+  kvErrorKind?: string;
   status?: number;
   reason?: string;
   error?: string;
@@ -69,6 +75,9 @@ export interface AuthLoginResponse {
   status?: number;
   serverEmpty?: boolean;
   networkError?: boolean;
+  quotaExceeded?: boolean;
+  kvError?: boolean;
+  kvErrorKind?: string;
   error?: string;
   reason?: string;
   token?: string;
@@ -83,6 +92,9 @@ export interface AuthLoginResponse {
 export interface VerifyExamEntryResponse {
   ok: boolean;
   networkError?: boolean;
+  quotaExceeded?: boolean;
+  kvError?: boolean;
+  kvErrorKind?: string;
   status?: number;
   serverTime?: number;
   error?: string;
@@ -104,6 +116,9 @@ export interface ReportViolationResponse {
   ok: boolean;
   engine?: 'vercel-kv' | 'vercel-serverless' | 'local';
   networkError?: boolean;
+  quotaExceeded?: boolean;
+  kvError?: boolean;
+  kvErrorKind?: string;
   status?: number;
   reason?: string;
   serverTime?: number;
@@ -121,6 +136,9 @@ export interface StartExamServerResponse {
   ok: boolean;
   engine?: 'vercel-kv' | 'vercel-serverless' | 'local';
   networkError?: boolean;
+  quotaExceeded?: boolean;
+  kvError?: boolean;
+  kvErrorKind?: string;
   timeout?: boolean;
   status?: number;
   reason?: string;
@@ -135,6 +153,9 @@ export interface SubmitExamServerResponse {
   ok: boolean;
   engine?: 'vercel-kv' | 'vercel-serverless' | 'local';
   networkError?: boolean;
+  quotaExceeded?: boolean;
+  kvError?: boolean;
+  kvErrorKind?: string;
   timeout?: boolean;
   fallbackClientGrade?: boolean;
   status?: number;
@@ -267,21 +288,44 @@ async function fetchWithTimeout(
 
 let cooldownUntilMs = 0;
 let consecutiveThrottleCount = 0;
+let lastCooldownQuotaExceeded = false;
+let lastCooldownKvErrorKind = '';
+let lastCooldownError = '';
 
-function markThrottleBackoff(status: number): void {
+function markThrottleBackoff(
+  status: number,
+  quotaExceeded?: boolean,
+  errorMsg?: string,
+  kvErrorKind?: string
+): void {
   // Never trigger cooldown backoff on 403 because /api/storage uses 403 for domain rejections
   // (e.g. non_active, locked, invalid_token, completed); only back off on 429 or 503.
   if (status === 429 || status === 503) {
     consecutiveThrottleCount = Math.min(consecutiveThrottleCount + 1, 4);
-    const baseMs = 15_000 * Math.pow(2, consecutiveThrottleCount - 1);
-    const jitterMs = Math.floor(Math.random() * 5_000);
-    cooldownUntilMs = Date.now() + Math.min(120_000, baseMs) + jitterMs;
+    const jitterMs = Math.floor(Math.random() * 10_000);
+    if (quotaExceeded) {
+      lastCooldownQuotaExceeded = true;
+      lastCooldownKvErrorKind = kvErrorKind || 'quota_exceeded';
+      lastCooldownError =
+        errorMsg ||
+        'Kuota bandwidth/request Database Redis (Upstash) habis (HTTP 429). Hubungkan database Redis baru di Vercel Marketplace lalu Redeploy.';
+      cooldownUntilMs = Date.now() + Math.min(120_000, 60_000 + jitterMs);
+    } else {
+      const baseMs = 15_000 * Math.pow(2, consecutiveThrottleCount - 1);
+      lastCooldownQuotaExceeded = false;
+      lastCooldownKvErrorKind = kvErrorKind || '';
+      if (errorMsg) lastCooldownError = errorMsg;
+      cooldownUntilMs = Date.now() + Math.min(120_000, baseMs) + (jitterMs % 5_000);
+    }
   }
 }
 
 function clearThrottleBackoff(): void {
   consecutiveThrottleCount = 0;
   cooldownUntilMs = 0;
+  lastCooldownQuotaExceeded = false;
+  lastCooldownKvErrorKind = '';
+  lastCooldownError = '';
 }
 
 export function isCloudSyncCoolingDown(): boolean {
@@ -316,10 +360,21 @@ export async function authenticateWithServer(
         clearThrottleBackoff();
         return json;
       }
+      if (res.status === 429 || res.status === 503) {
+        markThrottleBackoff(
+          res.status,
+          Boolean(json.quotaExceeded),
+          json.error,
+          json.kvErrorKind
+        );
+      }
       return {
         ok: false,
         status: res.status,
         serverEmpty: Boolean(json.serverEmpty),
+        quotaExceeded: Boolean(json.quotaExceeded),
+        kvError: Boolean(json.kvError),
+        kvErrorKind: json.kvErrorKind,
         error: json.error,
         reason: json.reason,
         completedSubjects: Array.isArray(json.completedSubjects)
@@ -343,6 +398,8 @@ export async function authenticateWithServer(
   const firstAttempt = await attemptLogin();
   if (
     !firstAttempt.ok &&
+    !firstAttempt.quotaExceeded &&
+    firstAttempt.status !== 429 &&
     (firstAttempt.status === 503 || firstAttempt.networkError)
   ) {
     await new Promise((resolve) => window.setTimeout(resolve, 450));
@@ -408,10 +465,21 @@ export async function verifyExamEntryWithServer(params: {
       clearThrottleBackoff();
       return json;
     }
+    if (res.status === 429 || res.status === 503) {
+      markThrottleBackoff(
+        res.status,
+        Boolean(json.quotaExceeded),
+        json.error,
+        json.kvErrorKind
+      );
+    }
     notifyIfSessionReplaced(res.status, json.reason, json.error);
     return {
       ok: false,
       status: res.status,
+      quotaExceeded: Boolean(json.quotaExceeded),
+      kvError: Boolean(json.kvError),
+      kvErrorKind: json.kvErrorKind,
       error: json.error,
       reason: json.reason,
       participantStatus: json.participantStatus,
@@ -459,6 +527,9 @@ export async function startExamOnServer(params: {
     return {
       ok: false,
       status: res.status,
+      quotaExceeded: Boolean(json.quotaExceeded),
+      kvError: Boolean(json.kvError),
+      kvErrorKind: json.kvErrorKind,
       reason: json.reason,
       error: json.error,
     };
@@ -525,6 +596,9 @@ export async function reportViolationToServer(
     return {
       ok: false,
       status: res.status,
+      quotaExceeded: Boolean(json.quotaExceeded),
+      kvError: Boolean(json.kvError),
+      kvErrorKind: json.kvErrorKind,
       reason: json.reason,
       error: json.error,
     };
@@ -563,11 +637,16 @@ export async function submitExamToServer(params: {
       },
       15_000
     );
-    if (res.status === 429 || res.status === 503) {
-      markThrottleBackoff(res.status);
-    }
     const json = (await res.json().catch(() => ({}))) as SubmitExamServerResponse;
     syncServerClock(json.serverTime);
+    if (res.status === 429 || res.status === 503) {
+      markThrottleBackoff(
+        res.status,
+        Boolean(json.quotaExceeded),
+        json.error,
+        json.kvErrorKind
+      );
+    }
     if (res.ok && json.ok) {
       clearThrottleBackoff();
       return {
@@ -579,6 +658,9 @@ export async function submitExamToServer(params: {
     return {
       ok: false,
       status: res.status,
+      quotaExceeded: Boolean(json.quotaExceeded),
+      kvError: Boolean(json.kvError),
+      kvErrorKind: json.kvErrorKind,
       reason: json.reason,
       fallbackClientGrade: Boolean(json.fallbackClientGrade),
       error: json.error,
@@ -622,6 +704,11 @@ export async function requestResetFromServer(username: string): Promise<boolean>
 
 export async function fetchVercelStorage(options?: {
   since?: number;
+  pkgSince?: number;
+  skipPackages?: boolean;
+  skipResults?: boolean;
+  skipStudents?: boolean;
+  studentHint?: string;
   force?: boolean;
 }): Promise<VercelStorageResponse> {
   if (!options?.force && Date.now() < cooldownUntilMs) {
@@ -629,17 +716,41 @@ export async function fetchVercelStorage(options?: {
       ok: false,
       engine: 'local',
       rateLimited: true,
+      ...(lastCooldownQuotaExceeded
+        ? {
+            quotaExceeded: true,
+            kvError: true,
+            kvErrorKind: lastCooldownKvErrorKind || 'quota_exceeded',
+          }
+        : {}),
+      ...(lastCooldownError ? { error: lastCooldownError } : {}),
       data: null,
     };
   }
 
   try {
-    const sinceQuery =
-      typeof options?.since === 'number' && options.since > 0
-        ? `?since=${Math.floor(options.since)}`
-        : '';
+    const params = new URLSearchParams();
+    if (typeof options?.since === 'number' && options.since > 0) {
+      params.set('since', String(Math.floor(options.since)));
+    }
+    if (typeof options?.pkgSince === 'number' && options.pkgSince > 0) {
+      params.set('pkgSince', String(Math.floor(options.pkgSince)));
+    }
+    if (options?.skipPackages) {
+      params.set('skipPackages', '1');
+    }
+    if (options?.skipResults) {
+      params.set('skipResults', '1');
+    }
+    if (options?.skipStudents) {
+      params.set('skipStudents', '1');
+    }
+    if (options?.studentHint && options.studentHint.trim()) {
+      params.set('studentHint', options.studentHint.trim().toUpperCase());
+    }
+    const queryStr = params.toString();
     const res = await fetchWithTimeout(
-      `/api/storage${sinceQuery}`,
+      `/api/storage${queryStr ? `?${queryStr}` : ''}`,
       {
         method: 'GET',
         headers: buildAuthHeaders(),
@@ -648,20 +759,33 @@ export async function fetchVercelStorage(options?: {
       12_000
     );
     if (!res.ok) {
+      const errJson = (await res.json().catch(() => ({}))) as {
+        reason?: string;
+        error?: string;
+        quotaExceeded?: boolean;
+        kvError?: boolean;
+        kvErrorKind?: string;
+      };
       if (res.status === 429 || res.status === 503) {
-        markThrottleBackoff(res.status);
+        markThrottleBackoff(
+          res.status,
+          Boolean(errJson.quotaExceeded),
+          errJson.error,
+          errJson.kvErrorKind
+        );
         return {
           ok: false,
           engine: 'local',
           rateLimited: true,
+          quotaExceeded: Boolean(errJson.quotaExceeded),
+          kvError: Boolean(errJson.kvError),
+          kvErrorKind: errJson.kvErrorKind,
           status: res.status,
+          reason: errJson.reason,
+          error: errJson.error,
           data: null,
         };
       }
-      const errJson = (await res.json().catch(() => ({}))) as {
-        reason?: string;
-        error?: string;
-      };
       notifyIfSessionReplaced(res.status, errJson.reason, errJson.error);
       return {
         ok: false,
@@ -669,6 +793,9 @@ export async function fetchVercelStorage(options?: {
         status: res.status,
         reason: errJson.reason,
         error: errJson.error,
+        quotaExceeded: Boolean(errJson.quotaExceeded),
+        kvError: Boolean(errJson.kvError),
+        kvErrorKind: errJson.kvErrorKind,
         data: null,
       };
     }
@@ -720,20 +847,33 @@ export async function saveVercelStorage(
           data: null,
         };
       }
+      const errJson = (await res.json().catch(() => ({}))) as {
+        reason?: string;
+        error?: string;
+        quotaExceeded?: boolean;
+        kvError?: boolean;
+        kvErrorKind?: string;
+      };
       if (res.status === 429 || res.status === 503) {
-        markThrottleBackoff(res.status);
+        markThrottleBackoff(
+          res.status,
+          Boolean(errJson.quotaExceeded),
+          errJson.error,
+          errJson.kvErrorKind
+        );
         return {
           ok: false,
           engine: 'local',
           rateLimited: true,
+          quotaExceeded: Boolean(errJson.quotaExceeded),
+          kvError: Boolean(errJson.kvError),
+          kvErrorKind: errJson.kvErrorKind,
           status: res.status,
+          reason: errJson.reason,
+          error: errJson.error,
           data: null,
         };
       }
-      const errJson = (await res.json().catch(() => ({}))) as {
-        reason?: string;
-        error?: string;
-      };
       notifyIfSessionReplaced(
         res.status,
         errJson.reason,
@@ -746,6 +886,9 @@ export async function saveVercelStorage(
         status: res.status,
         reason: errJson.reason,
         error: errJson.error,
+        quotaExceeded: Boolean(errJson.quotaExceeded),
+        kvError: Boolean(errJson.kvError),
+        kvErrorKind: errJson.kvErrorKind,
         data: null,
       };
     }
