@@ -3415,8 +3415,12 @@ export default function App() {
             !remoteHasParticipants ||
             isDefaultDemoParticipantsList(res.data.participants);
 
-          if (localHasRealParticipants && remoteIsDemoOnly) {
-            // Server instance cold-started or only has 8 demo students: keep our 131 real students and heal server
+          if (
+            isAdminOrProctorStage &&
+            localHasRealParticipants &&
+            remoteIsDemoOnly
+          ) {
+            // Server instance cold-started or only has 8 demo students: keep our real students and heal server when Admin/Proctor is signed in
             healParticipantsPayload = sanitizeParticipantRows(
               participantsRef.current
             );
@@ -3617,8 +3621,9 @@ export default function App() {
           setTimeout(() => {
             isApplyingRemoteUpdate.current = false;
           }, 150);
-        } else if (!isHydratedFromCloud.current) {
-          // Cold-start / empty server: Only seed from Admin/Proctor or if local holds real data.
+        } else if (isAdminOrProctorStage) {
+          // Empty server (e.g. newly connected Redis/KV): seed real local data once Admin/Proctor is authenticated
+          // regardless of whether unauthenticated login screen already ran an earlier GET.
           const localHasRealParticipants = !isDefaultDemoParticipantsList(
             participantsRef.current
           );
@@ -3630,14 +3635,11 @@ export default function App() {
 
           if (
             localHasRealParticipants ||
-            (isAdminOrProctorStage &&
-              (localHasActiveOrCustomSchedules || localHasQuestions))
+            localHasActiveOrCustomSchedules ||
+            localHasQuestions
           ) {
             const seedRes = await saveVercelStorage({
-              ...(isAdminOrProctorStage && localHasQuestions
-                ? { packages: packagesRef.current }
-                : {}),
-              ...(isAdminOrProctorStage && localHasActiveOrCustomSchedules
+              ...(localHasActiveOrCustomSchedules
                 ? {
                     schedules: schedulesRef.current,
                     forceReplaceSchedules: true,
@@ -3648,17 +3650,31 @@ export default function App() {
                     participants: sanitizeParticipantRows(
                       participantsRef.current
                     ),
+                    deletedParticipantIds: Array.from(
+                      readLocalDeletedSet(STORAGE_KEYS.DELETED_PARTICIPANTS)
+                    ),
                     forceReplaceParticipants: true,
                   }
                 : {}),
-              ...(isAdminOrProctorStage
+              ...(isAdminStage
                 ? {
-                    proctors: proctorsRef.current,
-                    activeToken: activeTokenRef.current,
-                    tokenUpdatedAt: tokenUpdatedAtRef.current || Date.now(),
-                    resultsHistory: resultsHistoryRef.current,
+                    adminSettings: adminSettingsRef.current,
+                    deletedScheduleIds: Array.from(
+                      readLocalDeletedSet(STORAGE_KEYS.DELETED_SCHEDULES)
+                    ),
+                    deletedPackageIds: Array.from(
+                      readLocalDeletedSet(STORAGE_KEYS.DELETED_PACKAGES)
+                    ),
                   }
                 : {}),
+              proctors: proctorsRef.current,
+              ...(activeTokenRef.current
+                ? {
+                    activeToken: activeTokenRef.current,
+                    tokenUpdatedAt: tokenUpdatedAtRef.current || Date.now(),
+                  }
+                : {}),
+              resultsHistory: resultsHistoryRef.current,
             });
             if (seedRes.ok) {
               if (typeof seedRes.updatedAt === 'number') {
@@ -3668,6 +3684,28 @@ export default function App() {
                 );
               }
               setStorageEngine(seedRes.engine);
+
+              if (localHasQuestions) {
+                for (const pkgItem of packagesRef.current) {
+                  if (!pkgItem || !pkgItem.id) continue;
+                  const pkgRes = await saveVercelStorage({
+                    packagePatch: [pkgItem],
+                  });
+                  if (pkgRes.ok && typeof pkgRes.updatedAt === 'number') {
+                    latestUpdatedAtRef.current = Math.max(
+                      latestUpdatedAtRef.current,
+                      pkgRes.updatedAt
+                    );
+                  }
+                }
+              }
+            } else if (seedRes.status === 401 || seedRes.status === 403) {
+              updateParticipantSyncError(
+                seedRes.reason === 'ephemeral_session_secret_missing' &&
+                  seedRes.error
+                  ? seedRes.error
+                  : 'Sesi login Administrator/Proktor telah berakhir di server (401). Silakan klik Keluar lalu login kembali agar data tersimpan ke server.'
+              );
             }
           }
         }
